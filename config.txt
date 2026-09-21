@@ -1,0 +1,2 @@
+platform = 2
+device = 0

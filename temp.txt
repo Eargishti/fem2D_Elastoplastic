@@ -1,0 +1,14 @@
+$\boldsymbol \sigma = [\sigma_{xx} \;\;\sigma_{yy} \;\;\sigma_{xy}]^T$: stress tensor (Nm$^{-2}$)\\\\
+$\boldsymbol \varepsilon = \;[\varepsilon_x \;\;\varepsilon_y \;\;\gamma_{xy}]^T $: strain tensor (m/m)\\\\
+$\boldsymbol u = [u_{1} \;\;v_1\;\;u_2\;\;v_2\;\;u_3\;\;v_3\;\;u_4\;\;v_4\;]^T $ displacement vector (m) \\\\
+$\Gamma_u$: Essential boundary condition partition\\\\
+$\Gamma_t$: Natural boundary condition partition\\\\
+$\boldsymbol \varepsilon^e$: Elastic strain tensor component \\\\
+$\boldsymbol \varepsilon^p$: Plastic strain tensor component \\\\
+$\bar \varepsilon^p $: Accumulated plastic strain scalar\\\\
+$\boldsymbol{D^e}$: Element Constitutive matrix (Nm$^{-2}$)\\\\
+$q*$ Generalized vector for internal variables\\\\
+$\sigma_y(q*)$: Yield stress function (Nm$^{-2}$)\\\\
+$f(\boldsymbol \sigma, q*) \le 0$: Yield criteria function. \\\\
+$ \boldsymbol {\dot \varepsilon^p}$: Plastic flow rate\\\\
+$\dot \lambda $ Plastic multiplier\\\\
