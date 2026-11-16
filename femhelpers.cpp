@@ -1,4 +1,6 @@
 #include "femhelpers.hpp"
+#include "matrixfunctions.hpp"
+#include <CL/cl.h>
 
 static const char* FEMKernelSource = R"CLC(
 
@@ -872,11 +874,130 @@ inline void Assemble(
     }
 }
 
+//=======================
+//BuildResidual
+//=======================
+__kernel void build_residual(
+    const index_t n,
+    const scalar loadFactor,
+
+    __global const scalar* Fext,
+    __global const scalar* Fint,
+
+    __global scalar* R)
+{
+    const index_t i =
+        get_global_id(0);
+
+    if (i >= n)
+        return;
+
+    R[i] =
+        loadFactor * Fext[i]
+        -
+        Fint[i];
+}
+
+
+//====
+//Apply matrix bc
+//===
+
+__kernel void apply_matrix_bc(
+    const index_t n,
+
+    __global const index_t* row_ptr,
+    __global const index_t* col_idx,
+
+    __global scalar* values,
+
+    __global const uchar* fixedMask)
+{
+    const index_t row =
+        get_global_id(0);
+
+    if (row >= n)
+        return;
+
+    for (index_t k = row_ptr[row];
+         k < row_ptr[row + 1];
+         ++k)
+    {
+        const index_t col =
+            col_idx[k];
+
+        if (fixedMask[row] ||
+            fixedMask[col])
+        {
+            values[k] =
+                (scalar)0;
+
+            if (row == col &&
+                fixedMask[row])
+            {
+                values[k] =
+                    (scalar)1;
+            }
+        }
+    }
+}
+
+//======================
+//Apply residual BC
+//======================
+
+__kernel void apply_residual_bc(
+    const index_t n,
+
+    __global scalar* R,
+
+    __global const uchar* fixedMask)
+{
+    const index_t i =
+        get_global_id(0);
+
+    if (i >= n)
+        return;
+
+    if (fixedMask[i])
+        R[i] = (scalar)0;
+}
+//=======================
+//Update displacements
+//=======================
+
+__kernel void update_displacement(
+    const index_t n,
+
+    __global scalar* U,
+    __global const scalar* dU,
+
+    __global const uchar* fixedMask)
+{
+    const index_t i =
+        get_global_id(0);
+
+    if (i >= n)
+        return;
+
+    if (fixedMask[i])
+    {
+        U[i] =
+            (scalar)0;
+    }
+    else
+    {
+        U[i] +=
+            dU[i];
+    }
+}
+
 
 
 // ============================================================
 // Element integration kernel
 // ============================================================
+
 
 __kernel void integrate_assemble_color(
     const index_t numElements,
@@ -1261,6 +1382,12 @@ __kernel void commit_state(
         alphaTrial[gp];
 }
 
+
+
+
+
+
+
 )CLC";
 
 
@@ -1307,99 +1434,94 @@ FlattenElementColors(const Mesh& mesh)
     return out;
 }
 
-
 void ApplyDirichletBC(
-    const CSRTopologyRectangle& csr,
-    const std::vector<index_t>& fixedDofs,
-    std::vector<scalar>& values,
-    std::vector<scalar>& residual)
+    const OpenCLRuntime& runtime,
+    FEMOpenCL& fem,
+    SparseMatrixOpenCL& sparse)
 {
-    std::vector<char>
-        isFixed(
-            csr.n,
-            0
+    // ========================================================
+    // Modify matrix
+    //
+    // Fixed row/column -> 0
+    // Fixed diagonal   -> 1
+    // ========================================================
+
+    size_t matrixGlobalSize =
+        roundUp(
+            static_cast<size_t>(
+                sparse.n
+            ),
+            fem.systemLocalSize
         );
 
-    for (index_t dof :
-         fixedDofs)
-    {
-        isFixed[dof] = 1;
-        residual[dof] = 0.0f;
-    }
+    checkOpenCLError(
+        clEnqueueNDRangeKernel(
+            runtime.queue,
+            fem.kApplyMatrixBC,
+            1,
+            nullptr,
+            &matrixGlobalSize,
+            &fem.systemLocalSize,
+            0,
+            nullptr,
+            nullptr
+        ),
+        "apply_matrix_bc"
+    );
 
-    for (index_t row = 0;
-         row < csr.n;
-         ++row)
-    {
-        for (index_t k =
-                 csr.rowPtr[row];
-             k <
-                 csr.rowPtr[row + 1];
-             ++k)
-        {
-            index_t col =
-                csr.colIdx[k];
+    // ========================================================
+    // Modify residual
+    //
+    // Fixed DOF -> R_i = 0
+    // ========================================================
 
-            if (isFixed[row]
-                ||
-                isFixed[col])
-            {
-                values[k] = 0.0f;
-            }
-        }
-    }
+    size_t residualGlobalSize =
+        roundUp(
+            static_cast<size_t>(
+                fem.numDofs
+            ),
+            fem.systemLocalSize
+        );
 
-    for (index_t dof :
-         fixedDofs)
-    {
-        bool found =
-            false;
-
-        for (index_t k =
-                 csr.rowPtr[dof];
-             k <
-                 csr.rowPtr[dof + 1];
-             ++k)
-        {
-            if (csr.colIdx[k]
-                ==
-                dof)
-            {
-                values[k] =
-                    1.0f;
-
-                found =
-                    true;
-
-                break;
-            }
-        }
-
-        if (!found)
-            throw std::runtime_error(
-                "Missing diagonal CSR entry."
-            );
-    }
+    checkOpenCLError(
+        clEnqueueNDRangeKernel(
+            runtime.queue,
+            fem.kApplyResidualBC,
+            1,
+            nullptr,
+            &residualGlobalSize,
+            &fem.systemLocalSize,
+            0,
+            nullptr,
+            nullptr
+        ),
+        "apply_residual_bc"
+    );
 }
+
 
 FEMOpenCL InitializeFEMOpenCL(
     const OpenCLRuntime& runtime,
 	SparseMatrixOpenCL& mat,
-    const Mesh& mesh,
-    const CSRTopologyRectangle& csr)
+	ResidualIncrementOpenCL& incr,
+	const std::vector<scalar>& externalForce,
+	const std::vector<index_t>& fixedDofs,
+    Mesh& mesh,
+	const Material& material)
 {
     FEMOpenCL fem{};
+    // Shared CSR/residual/increment buffers are uploaded before FEM binds them.
+    if (!mat.dRowPtr || !mat.dColIdx || !mat.dKvalues || !incr.dResidual || !incr.ddeltaU ||
+        mat.n != mesh.numDofs || externalForce.size() != static_cast<size_t>(mesh.numDofs))
+        throw std::invalid_argument("Initialize shared system buffers before FEM; dimensions must match.");
+    if (mesh.elements.size() != static_cast<size_t>(mesh.numElements))
+        throw std::invalid_argument("FEM initialization requires host element records (not already consumed).");
 
     fem.numElements =
         mesh.numElements;
 
     fem.numDofs =
         mesh.numDofs;
-
-    mat.nnz =
-        static_cast<index_t>(
-            csr.colIdx.size()
-        );
 
     fem.numGaussPoints =
         mesh.numElements * 4;
@@ -1512,57 +1634,80 @@ FEMOpenCL InitializeFEMOpenCL(
         "clCreateKernel(commit_state)"
     );
 
-    // ========================================================
-    // Flatten static mesh data
-    // ========================================================
-
-    std::vector<index_t> elementDofs =
-        FlattenElementDofs(mesh);
-
-    std::vector<index_t> elementColors =
-        FlattenElementColors(mesh);
-
-    // ========================================================
-    // Static topology buffers
-    // ========================================================
-
-    fem.dElementDofs =
-        clCreateBuffer(
-            runtime.context,
-            CL_MEM_READ_ONLY |
-            CL_MEM_COPY_HOST_PTR,
-
-            elementDofs.size()
-            *
-            sizeof(index_t),
-
-            elementDofs.data(),
-            &err
-        );
-
-    checkOpenCLError(
-        err,
-        "clCreateBuffer(elementDofs)"
+fem.kBuildResidual =
+    clCreateKernel(
+        fem.program,
+        "build_residual",
+        &err
     );
 
-    fem.dElementColors =
-        clCreateBuffer(
-            runtime.context,
-            CL_MEM_READ_ONLY |
-            CL_MEM_COPY_HOST_PTR,
+checkOpenCLError(
+    err,
+    "clCreateKernel(build_residual)"
+);
 
-            elementColors.size()
-            *
-            sizeof(index_t),
 
-            elementColors.data(),
-            &err
-        );
-
-    checkOpenCLError(
-        err,
-        "clCreateBuffer(elementColors)"
+fem.kApplyMatrixBC =
+    clCreateKernel(
+        fem.program,
+        "apply_matrix_bc",
+        &err
     );
+
+checkOpenCLError(
+    err,
+    "clCreateKernel(apply_matrix_bc)"
+);
+
+
+fem.kApplyResidualBC =
+    clCreateKernel(
+        fem.program,
+        "apply_residual_bc",
+        &err
+    );
+
+checkOpenCLError(
+    err,
+    "clCreateKernel(apply_residual_bc)"
+);
+
+
+fem.kUpdateDisplacement =
+    clCreateKernel(
+        fem.program,
+        "update_displacement",
+        &err
+    );
+
+checkOpenCLError(
+    err,
+    "clCreateKernel(update_displacement)"
+);
+
+
+checkOpenCLError(
+    err,
+    "clCreateKernel(update_displacement)"
+);
+
+    // ========================================================
+    // Upload one flattened array at a time. CL_MEM_COPY_HOST_PTR completes the
+    // copy before returning, so each temporary dies at the end of its statement.
+    // ========================================================
+
+    const auto uploadIndices = [&](const std::vector<index_t>& data, const char* name) {
+        cl_mem buffer = clCreateBuffer(runtime.context, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR,
+            data.size() * sizeof(index_t), const_cast<index_t*>(data.data()), &err);
+        checkOpenCLError(err, name);
+        return buffer;
+    };
+    fem.dElementDofs = uploadIndices(FlattenElementDofs(mesh), "clCreateBuffer(elementDofs)");
+    fem.dElementColors = uploadIndices(FlattenElementColors(mesh), "clCreateBuffer(elementColors)");
+
+    // No assembly, solver, analytical or output routine uses the element records
+    // after these uploads. swap releases capacity; clear() alone would retain it.
+    std::vector<Q4Element>().swap(mesh.elements);
 
 
     // ========================================================
@@ -1609,28 +1754,12 @@ FEMOpenCL InitializeFEMOpenCL(
         *
         sizeof(scalar);
 
-    std::vector<scalar> zeroEp(
-        static_cast<size_t>(
-            fem.numGaussPoints
-        ) * 6,
-        static_cast<scalar>(0)
-    );
-
-    std::vector<scalar> zeroAlpha(
-        fem.numGaussPoints,
-        static_cast<scalar>(0)
-    );
-
     fem.dEpCommitted =
         clCreateBuffer(
             runtime.context,
-            CL_MEM_READ_WRITE |
-            CL_MEM_COPY_HOST_PTR,
-
+            CL_MEM_READ_WRITE,
             epBytes,
-
-            zeroEp.data(),
-
+			nullptr,
             &err
         );
 
@@ -1638,17 +1767,18 @@ FEMOpenCL InitializeFEMOpenCL(
         err,
         "clCreateBuffer(epCommitted)"
     );
+	cl_uchar zero = 0;
+
+	checkOpenCLError(
+			clEnqueueFillBuffer(runtime.queue, fem.dEpCommitted, &zero, sizeof(zero), 0, epBytes, 0, nullptr, nullptr), "clEnqueueFillBuffer(fem.dEpComitted)");
+
 
     fem.dAlphaCommitted =
         clCreateBuffer(
             runtime.context,
-            CL_MEM_READ_WRITE |
-            CL_MEM_COPY_HOST_PTR,
-
+            CL_MEM_READ_WRITE,
             alphaBytes,
-
-            zeroAlpha.data(),
-
+			nullptr,
             &err
         );
 
@@ -1656,6 +1786,10 @@ FEMOpenCL InitializeFEMOpenCL(
         err,
         "clCreateBuffer(alphaCommitted)"
     );
+
+
+	checkOpenCLError(
+			clEnqueueFillBuffer(runtime.queue, fem.dAlphaCommitted, &zero, sizeof(zero), 0, alphaBytes, 0, nullptr, nullptr), "clEnqueueFillBuffer(fem.dAlphaCommitted)");
 
     fem.dEpTrial =
         clCreateBuffer(
@@ -1689,25 +1823,6 @@ FEMOpenCL InitializeFEMOpenCL(
     // Global assembled arrays
     // ========================================================
 
-    fem.dKvalues =
-        clCreateBuffer(
-            runtime.context,
-            CL_MEM_READ_WRITE,
-
-            static_cast<size_t>(
-                mat.nnz
-            )
-            *
-            sizeof(scalar),
-
-            nullptr,
-            &err
-        );
-
-    checkOpenCLError(
-        err,
-        "clCreateBuffer(global Kvalues)"
-    );
 
     fem.dFint =
         clCreateBuffer(
@@ -1728,6 +1843,8 @@ FEMOpenCL InitializeFEMOpenCL(
         err,
         "clCreateBuffer(global Fint)"
     );
+	
+
 
     // ========================================================
     // Workgroup sizes
@@ -1773,55 +1890,96 @@ FEMOpenCL InitializeFEMOpenCL(
             fem.systemLocalSize
         );
 
-    return fem;
-}
-
-void UploadFEMDisplacement(
-    const OpenCLRuntime& runtime,
-    FEMOpenCL& fem,
-    const std::vector<scalar>& U)
-{
-    if (
-        U.size()
-        !=
-        static_cast<size_t>(
-            fem.numDofs
-        )
-    )
-    {
-        throw std::runtime_error(
-            "U size mismatch."
+    fem.rightHandVectorGlobalSize =
+        roundUp(
+            fem.numDofs,
+            fem.systemLocalSize
         );
-    }
 
-    checkOpenCLError(
-        clEnqueueWriteBuffer(
-            runtime.queue,
-            fem.dU,
-            CL_FALSE,
-            0,
+	const size_t vectorBytes =
+	    static_cast<size_t>(
+	        fem.numDofs
+	    )
+	    *
+	    sizeof(scalar);
+	
+	fem.dFext =
+	    clCreateBuffer(
+	        runtime.context,
+	        CL_MEM_READ_ONLY |
+	        CL_MEM_COPY_HOST_PTR,
+	
+	        vectorBytes,
+	
+	        const_cast<scalar*>(
+	            externalForce.data()
+	        ),
+	
+	        &err
+	    );
+	
+	checkOpenCLError(
+	    err,
+	    "clCreateBuffer(Fext)"
+	);
 
-            U.size()
-            *
-            sizeof(scalar),
 
-            U.data(),
+	std::vector<cl_uchar>
+	fixedMask(
+	    fem.numDofs,
+	    static_cast<cl_uchar>(0)
+	);
+	
+	for (index_t dof : fixedDofs)
+	{
+	    if (
+	        dof < 0 ||
+	        dof >= fem.numDofs
+	    )
+	    {
+	        throw std::runtime_error(
+	            "Fixed DOF out of range."
+	        );
+	    }
+	
+	    fixedMask[dof] =
+	        static_cast<cl_uchar>(1);
+	}
 
-            0,
-            nullptr,
-            nullptr
-        ),
-        "Upload FEM displacement"
-    );
-}
+	fem.dFixedMask =
+	    clCreateBuffer(
+	        runtime.context,
+	        CL_MEM_READ_ONLY |
+	        CL_MEM_COPY_HOST_PTR,
+	
+	        static_cast<size_t>(
+	            fem.numDofs
+	        )
+	        *
+	        sizeof(cl_uchar),
+	
+	        fixedMask.data(),
+	
+	        &err
+	    );
+	
+	checkOpenCLError(
+	    err,
+	    "clCreateBuffer(fixedMask)"
+	);
 
-void IntegrateElementsAssembleColor(
-    const OpenCLRuntime& runtime,
-	SparseMatrixOpenCL& mat,
-    FEMOpenCL& fem,
-    const Mesh& mesh,
-    const Material& material)
-{
+	//Because they will remain constantt (forever!)
+	//and ever
+
+
+
+
+    // mat and incr remain the owners of the shared device allocations.
+
+//Setting kernel arguments
+//================================
+
+
     const scalar hx =
         static_cast<scalar>(
             mesh.h
@@ -1847,9 +2005,6 @@ void IntegrateElementsAssembleColor(
     const scalar thickness =
         material.thickness;
 
-    // ========================================================
-    // Arguments invariant across the four color launches
-    // ========================================================
 
     checkOpenCLError(
         clSetKernelArg(
@@ -2021,12 +2176,14 @@ void IntegrateElementsAssembleColor(
         "integrate-assemble col_idx"
     );
 
+	//ResidualIncrementOpenCL incr;
     checkOpenCLError(
         clSetKernelArg(
             fem.kIntegrateAssemble,
             18,
             sizeof(cl_mem),
-            &fem.dKvalues
+            &mat.dKvalues
+
         ),
         "integrate-assemble Kvalues"
     );
@@ -2040,6 +2197,194 @@ void IntegrateElementsAssembleColor(
         ),
         "integrate-assemble Fint"
     );
+
+
+
+
+
+	checkOpenCLError(
+    clSetKernelArg(
+        fem.kBuildResidual,
+        0,
+        sizeof(index_t),
+        &fem.numDofs
+    ),
+    "buildResidual n"
+);
+
+	//Argument 1 changes
+	//(See BuildResidual)
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kBuildResidual,
+        2,
+        sizeof(cl_mem),
+        &fem.dFext
+    ),
+    "buildResidual Fext"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kBuildResidual,
+        3,
+        sizeof(cl_mem),
+        &fem.dFint
+    ),
+    "buildResidual Fint"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kBuildResidual,
+        4,
+        sizeof(cl_mem),
+        &incr.dResidual
+    ),
+    "buildResidual R"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyMatrixBC,
+        0,
+        sizeof(index_t),
+        &mat.n
+    ),
+    "matrixBC n"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyMatrixBC,
+        1,
+        sizeof(cl_mem),
+        &mat.dRowPtr
+    ),
+    "matrixBC row_ptr"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyMatrixBC,
+        2,
+        sizeof(cl_mem),
+        &mat.dColIdx
+    ),
+    "matrixBC col_idx"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyMatrixBC,
+        3,
+        sizeof(cl_mem),
+        &mat.dKvalues
+    ),
+    "matrixBC values"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyMatrixBC,
+        4,
+        sizeof(cl_mem),
+        &fem.dFixedMask
+    ),
+    "matrixBC fixedMask"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyResidualBC,
+        0,
+        sizeof(index_t),
+        &fem.numDofs
+    ),
+    "residualBC n"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyResidualBC,
+        1,
+        sizeof(cl_mem),
+		&incr.dResidual
+    ),
+    "residualBC residual"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kApplyResidualBC,
+        2,
+        sizeof(cl_mem),
+        &fem.dFixedMask
+    ),
+    "residualBC fixedMask"
+);
+
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kUpdateDisplacement,
+        0,
+        sizeof(index_t),
+        &fem.numDofs
+    ),
+    "updateDisplacement n"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kUpdateDisplacement,
+        1,
+        sizeof(cl_mem),
+        &fem.dU
+    ),
+    "updateDisplacement U"
+);
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kUpdateDisplacement,
+        2,
+        sizeof(cl_mem),
+        &incr.ddeltaU
+    ),
+    "updateDisplacement U"
+);
+
+
+checkOpenCLError(
+    clSetKernelArg(
+        fem.kUpdateDisplacement,
+        3,
+        sizeof(cl_mem),
+        &fem.dFixedMask
+    ),
+    "updateDisplacement fixedMask"
+);
+
+
+
+
+    return fem;
+}
+
+//void UploadFEMDisplacement
+
+void IntegrateElementsAssembleColor(
+    const OpenCLRuntime& runtime,
+	SparseMatrixOpenCL&,
+	ResidualIncrementOpenCL&,
+    FEMOpenCL& fem,
+    const Mesh&,
+    const Material&)
+{
+    // ========================================================
+    // Arguments invariant across the four color launches
+    // ========================================================
 
     // ========================================================
     // Execute four colors sequentially
@@ -2079,6 +2424,7 @@ void IntegrateElementsAssembleColor(
 void ZeroFEMGlobalSystem(
     const OpenCLRuntime& runtime,
 	SparseMatrixOpenCL& mat,
+	ResidualIncrementOpenCL&,
     FEMOpenCL& fem)
 {
     checkOpenCLError(
@@ -2106,7 +2452,7 @@ void ZeroFEMGlobalSystem(
             fem.kZero,
             2,
             sizeof(cl_mem),
-            &fem.dKvalues
+            &mat.dKvalues
         ),
         "zero Kvalues"
     );
@@ -2139,140 +2485,65 @@ void ZeroFEMGlobalSystem(
 
 
 
-void ReadFEMGlobalSystem(
-    const OpenCLRuntime& runtime,
-	SparseMatrixOpenCL& mat,
-    FEMOpenCL& fem,
-    std::vector<scalar>& Kvalues,
-    std::vector<scalar>& Fint)
-{
-    Kvalues.resize(
-        mat.nnz
-    );
+//void ReadFEMGlobalSystem(
 
-    Fint.resize(
-        fem.numDofs
-    );
 
-    checkOpenCLError(
-        clEnqueueReadBuffer(
-            runtime.queue,
-            fem.dKvalues,
-            CL_TRUE,
-            0,
 
-            static_cast<size_t>(
-                mat.nnz
-            )
-            *
-            sizeof(scalar),
+//scalar RelativeIncrementNorm(
+//    const std::vector<scalar>& dU,
+//    const std::vector<scalar>& U)
+//{
+//    scalar numerator =
+//        L2NormScalar(dU);
+//
+//    scalar denominator =
+//        std::max(
+//            L2NormScalar(U),
+//            static_cast<scalar>(1e-12)
+//        );
+//
+//    return numerator /
+//           denominator;
+//}
 
-            Kvalues.data(),
 
-            0,
-            nullptr,
-            nullptr
-        ),
-        "Read FEM Kvalues"
-    );
-
-    checkOpenCLError(
-        clEnqueueReadBuffer(
-            runtime.queue,
-            fem.dFint,
-            CL_TRUE,
-            0,
-
-            static_cast<size_t>(
-                fem.numDofs
-            )
-            *
-            sizeof(scalar),
-
-            Fint.data(),
-
-            0,
-            nullptr,
-            nullptr
-        ),
-        "Read FEM Fint"
-    );
-}
-
-scalar L2Norm(
-    const std::vector<scalar>& x)
-{
-    double s = 0.0;
-
-    for (scalar v : x)
-        s +=
-            static_cast<double>(v)
-            *
-            static_cast<double>(v);
-
-    return static_cast<scalar>(
-        std::sqrt(s)
-    );
-}
-
-scalar L2NormScalar(
-    const std::vector<scalar>& x)
-{
-    double sum = 0.0;
-
-    for (scalar v : x) {
-        double vd =
-            static_cast<double>(v);
-
-        sum += vd * vd;
-    }
-
-    return static_cast<scalar>(
-        std::sqrt(sum)
-    );
-}
-
-scalar RelativeIncrementNorm(
-    const std::vector<scalar>& dU,
-    const std::vector<scalar>& U)
-{
-    scalar numerator =
-        L2NormScalar(dU);
-
-    scalar denominator =
-        std::max(
-            L2NormScalar(U),
-            static_cast<scalar>(1e-12)
-        );
-
-    return numerator /
-           denominator;
-}
 
 void BuildResidual(
-    const std::vector<scalar>& externalForce,
-    const std::vector<scalar>& internalForce,
-    scalar loadFactor,
-    std::vector<scalar>& residual)
+    const OpenCLRuntime& runtime,
+    FEMOpenCL& fem,
+    scalar loadFactor)
 {
-    residual.resize(
-        externalForce.size()
+
+    checkOpenCLError(
+        clSetKernelArg(
+            fem.kBuildResidual,
+            1,
+            sizeof(scalar),
+            &loadFactor
+        ),
+        "buildResidual loadFactor"
     );
 
-    for (
-        size_t i = 0;
-        i < residual.size();
-        ++i
-    )
-    {
-        residual[i] =
-            loadFactor
-            *
-            externalForce[i]
-            -
-            internalForce[i];
-    }
+
+    checkOpenCLError(
+        clEnqueueNDRangeKernel(
+            runtime.queue,
+            fem.kBuildResidual,
+            1,
+            nullptr,
+            &fem.rightHandVectorGlobalSize,
+            &fem.systemLocalSize,
+            0,
+            nullptr,
+            nullptr
+        ),
+        "build_residual"
+    );
 }
+
+
+
+
 
 void EvaluateFEMSystem(
     const OpenCLRuntime& runtime,
@@ -2280,27 +2551,20 @@ void EvaluateFEMSystem(
     FEMOpenCL& fem,
     const Mesh& mesh,
     const Material& material,
-    const std::vector<scalar>& U,
-    std::vector<scalar>& Kvalues,
-    std::vector<scalar>& Fint)
+    //const std::vector<scalar>& U,
+    //std::vector<scalar>& Kvalues,
+    //std::vector<scalar>& Fint,
+	ResidualIncrementOpenCL incr)
+
 {
     // ========================================================
-    // 1. Upload current Newton displacement
-    // ========================================================
-
-    UploadFEMDisplacement(
-        runtime,
-        fem,
-        U
-    );
-
-    // ========================================================
-    // 2. Clear global system ONCE
+    // 1. Clear global system ONCE
     // ========================================================
 
     ZeroFEMGlobalSystem(
         runtime,
 		mat,
+		incr,
         fem
     );
 
@@ -2325,6 +2589,7 @@ void EvaluateFEMSystem(
     IntegrateElementsAssembleColor(
         runtime,
 		mat,
+		incr,
         fem,
         mesh,
         material
@@ -2339,13 +2604,6 @@ void EvaluateFEMSystem(
     // directly into PCG.
     // ========================================================
 
-    ReadFEMGlobalSystem(
-        runtime,
-		mat,
-        fem,
-        Kvalues,
-        Fint
-    );
 }
 
 
@@ -2430,6 +2688,38 @@ void CommitFEMState(
     );
 }
 
+void UpdateFEMDisplacement(
+    const OpenCLRuntime& runtime,
+    FEMOpenCL& fem,
+    cl_mem dDeltaU)
+{
+    checkOpenCLError(
+        clSetKernelArg(
+            fem.kUpdateDisplacement,
+            2,
+            sizeof(cl_mem),
+            &dDeltaU
+        ),
+        "updateDisplacement deltaU"
+    );
+
+    checkOpenCLError(
+        clEnqueueNDRangeKernel(
+            runtime.queue,
+            fem.kUpdateDisplacement,
+            1,
+            nullptr,
+            &fem.rightHandVectorGlobalSize,
+            &fem.systemLocalSize,
+            0,
+            nullptr,
+            nullptr
+        ),
+        "update_displacement"
+    );
+}
+
+
 
 void SolveNonlinearProblem(
     const OpenCLRuntime& runtime,
@@ -2438,81 +2728,159 @@ void SolveNonlinearProblem(
     PCGOpenCL& pcg,
 
     const Mesh& mesh,
-    const CSRTopologyRectangle& csr,
     const Material& material,
 
-    const std::vector<scalar>& externalForce,
-    const std::vector<index_t>& fixedDofs,
+    //const std::vector<index_t>& fixedDofs,
 
-    std::vector<scalar>& U,
+    //std::vector<scalar>& U,
+	//externalFroce is is in fem.dFext, fixedDofs is in fem.dFixedMask, 
+	//U is now fem.dU
+	//deltaU is  now incr.ddeltaU
 
+	std::vector<scalar>& solution,
+	ResidualIncrementOpenCL& incr,
     index_t numLoadSteps,
     index_t maxNewtonIterations,
 
     scalar newtonTolerance,
     scalar pcgTolerance,
 
-    index_t maxPCGIterations)
+    index_t maxPCGIterations, index_t checkEveryPCGIteration,
+    LinearSolverBackend linearSolver)
 {
+    if (numLoadSteps <= 0 || maxNewtonIterations <= 0 ||
+        !std::isfinite(newtonTolerance) || newtonTolerance <= 0)
+        throw std::invalid_argument("Invalid nonlinear iteration limits or tolerance.");
     const index_t ndof =
         mesh.numDofs;
 
-    if (
-        externalForce.size()
-        !=
-        static_cast<size_t>(ndof)
-    )
-    {
-        throw std::runtime_error(
-            "External force vector size mismatch."
-        );
+    std::cout << "Linear solver: " << LinearSolverName(linearSolver) << '\n';
+    std::unique_ptr<ViennaCLSolver> librarySolver;
+    if (linearSolver == LinearSolverBackend::ViennaCLCG) {
+        librarySolver = std::make_unique<ViennaCLSolver>(runtime, mat, incr);
+    } else if (!pcg.program) {
+        // Allocate custom workspace only when this backend is actually selected.
+        pcg = InitializePCGWorkspaceOpenCL(runtime, mat, incr,
+                                           maxPCGIterations, checkEveryPCGIteration);
     }
 
     // ========================================================
     // Initial displacement
     // ========================================================
 
-    U.assign(
-        ndof,
-        static_cast<scalar>(0)
-    );
+    //U.assign(
+    //    ndof,
+    //    static_cast<scalar>(0)
+    //);
+	
+
+
+	scalar fill_pattern = (scalar) 0.0; // initialization value
+	size_t buffer_size_bytes = ndof * sizeof(scalar);
+
+	ReductionOpenCL redct(runtime, ndof);
+	NormResidualScalars normrs(runtime, redct);
+
+	solution.resize(ndof);
+	
+	checkOpenCLError(clEnqueueFillBuffer(
+	    runtime.queue,
+	    fem.dU,          	    
+		&fill_pattern,          	
+		sizeof(scalar),          
+	    0,                      	    
+		buffer_size_bytes,
+	    0, NULL, NULL           // Events setup
+	), "clEnqueueFillBuffer" "fem.dU");
+
+
+
 
     // ========================================================
     // Persistent host-side work vectors
     // ========================================================
 
-    std::vector<scalar> Kvalues(
-        csr.colIdx.size(),
-        static_cast<scalar>(0)
-    );
+	//used to be colIdx.size()
+	buffer_size_bytes = mat.nnz * sizeof(scalar);
+	checkOpenCLError(clEnqueueFillBuffer(
+	    runtime.queue,
+	    mat.dKvalues,          	    
+		&fill_pattern,          	
+		sizeof(scalar),          
+	    0,                      	    
+		buffer_size_bytes,
+	    0, NULL, NULL           // Events setup
+	), "clEnqueueFillBuffer" "mat.dKvalues");
 
-    std::vector<scalar> Fint(
-        ndof,
-        static_cast<scalar>(0)
-    );
 
-    std::vector<scalar> residual(
-        ndof,
-        static_cast<scalar>(0)
-    );
+  //  std::vector<scalar> Fint(
+  //      ndof,
+  //      static_cast<scalar>(0)
+  //  );
+  
+	buffer_size_bytes = ndof * sizeof(scalar);
+	checkOpenCLError(clEnqueueFillBuffer(
+	    runtime.queue,
+	    fem.dFint,          	    
+		&fill_pattern,          	
+		sizeof(scalar),          
+	    0,                      	    
+		buffer_size_bytes,
+	    0, NULL, NULL         
+	), "clEnqueueFillBuffer" "fem.dFint");
 
-    std::vector<scalar> deltaU(
-        ndof,
-        static_cast<scalar>(0)
-    );
+
+  //  std::vector<scalar> residual(
+  //      ndof,
+  //      static_cast<scalar>(0)
+  //  );
+
+
+	checkOpenCLError(clEnqueueFillBuffer(
+	    runtime.queue,
+	    incr.dResidual,          	    
+		&fill_pattern,          	
+		sizeof(scalar),          
+	    0,                      	    
+		buffer_size_bytes,
+	    0, NULL, NULL           
+	), "clEnqueueFillBuffer" "incr.dResidual");
+
+  //  std::vector<scalar> deltaU(
+  //      ndof,
+  //      static_cast<scalar>(0)
+  //  );
+
+	checkOpenCLError(clEnqueueFillBuffer(
+	    runtime.queue,
+	    incr.ddeltaU,          	    
+		&fill_pattern,          	
+		sizeof(scalar),          
+	    0,                      	    
+		buffer_size_bytes,
+	    0, NULL, NULL           
+	), "clEnqueueFillBuffer" "incr.ddeltaU");
+
 
     // ========================================================
     // Full-load external-force norm
     // ========================================================
 
-    const scalar fullForceNorm =
-        L2NormScalar(
-            externalForce
-        );
+	
+    scalar fullForceNorm;
+ //       L2NormScalar(
+ //           externalForce
+ //       );
+
+	redct.DeviceL2Norm(runtime, fem.dFext, &fullForceNorm, normrs.dfullForceNorm);
 
     // ========================================================
     // Load stepping
     // ========================================================
+
+	//maxPCGIterations ~ 5000
+	//checkEvery ~ 72
+	
 
     for (
         index_t loadStep = 1;
@@ -2576,9 +2944,7 @@ void SolveNonlinearProblem(
                 fem,
                 mesh,
                 material,
-                U,
-                Kvalues,
-                Fint
+				incr
             );
 
             // =================================================
@@ -2588,10 +2954,9 @@ void SolveNonlinearProblem(
             // =================================================
 
             BuildResidual(
-                externalForce,
-                Fint,
-                loadFactor,
-                residual
+					runtime,
+					fem,
+					loadFactor
             );
 
             // =================================================
@@ -2606,20 +2971,21 @@ void SolveNonlinearProblem(
             // =================================================
 
             ApplyDirichletBC(
-                csr,
-                fixedDofs,
-                Kvalues,
-                residual
+				runtime,
+				fem,
+				mat	
             );
 
             // =================================================
             // 4. Global residual norm
             // =================================================
 
-            scalar residualNorm =
-                L2NormScalar(
-                    residual
-                );
+          //  scalar residualNorm =
+          //      L2NormScalar(
+          //          residual
+          //      );
+		  scalar residualNorm;
+			redct.DeviceL2Norm(runtime, incr.dResidual, &residualNorm, normrs.dresidualNorm);
 
             scalar relativeResidual =
                 residualNorm
@@ -2691,30 +3057,37 @@ void SolveNonlinearProblem(
             // Initial Newton correction guess = zero.
             // =================================================
 
-            std::fill(
-                deltaU.begin(),
-                deltaU.end(),
-                static_cast<scalar>(0)
-            );
+           // std::fill(
+           //     deltaU.begin(),
+           //     deltaU.end(),
+           //     static_cast<scalar>(0)
+           // );
 
-            bool pcgConverged =
-                solvePCGOpenCL(
-                    pcg,
-					mat,
-					runtime,
-                    Kvalues,
-                    residual,
-                    deltaU,
-                    maxPCGIterations,
-                    pcgTolerance
-                );
+		checkOpenCLError(clEnqueueFillBuffer(
+		    runtime.queue,
+		    incr.ddeltaU,          	    
+			&fill_pattern,          	
+			sizeof(scalar),          
+		    0,                      	    
+			buffer_size_bytes,
+		    0, NULL, NULL           
+		), "clEnqueueFillBuffer" "incr.ddeltaU");
+
+            bool pcgConverged;
+            if (librarySolver) {
+                const auto result = librarySolver->Solve(maxPCGIterations, pcgTolerance);
+                pcgConverged = result.converged;
+                std::cout << "ViennaCL: " << result.iterations
+                          << " iterations, true relative residual = " << result.relativeResidual << '\n';
+            } else {
+                pcgConverged = solvePCGOpenCL(pcg, mat, runtime, incr,
+                                             maxPCGIterations, checkEveryPCGIteration, pcgTolerance);
+            }
 
             if (!pcgConverged)
             {
-                throw std::runtime_error(
-                    "PCG failed to converge during "
-                    "Newton iteration."
-                );
+                throw std::runtime_error(std::string(LinearSolverName(linearSolver)) +
+                                         " failed to converge during Newton iteration.");
             }
 
             // =================================================
@@ -2723,41 +3096,43 @@ void SolveNonlinearProblem(
             // U_{k+1} = U_k + deltaU
             // =================================================
 
-            for (
-                index_t i = 0;
-                i < ndof;
-                ++i
-            )
-            {
-                U[i] +=
-                    deltaU[i];
-            }
+		   	//UPDATE FEM DISPLACEMENT DOES BOTH
+           // for (
+           //     index_t i = 0;
+           //     i < ndof;
+           //     ++i
+           // )
+           // {
+           //     U[i] +=
+           //         deltaU[i];
+           // }
 
-            // =================================================
-            // Enforce exact homogeneous constraints on U too.
-            //
-            // In exact arithmetic deltaU on these DOFs is zero,
-            // but doing this prevents numerical drift.
-            // =================================================
+            //for (
+            //    index_t dof :
+            //    fixedDofs
+            //)
+            //{
+            //    U[dof] =
+            //        static_cast<scalar>(0);
+            //}
+			
+		   UpdateFEMDisplacement(
+		   	 runtime,
+		   	 fem,
+		   	 incr.ddeltaU);
 
-            for (
-                index_t dof :
-                fixedDofs
-            )
-            {
-                U[dof] =
-                    static_cast<scalar>(0);
-            }
 
             // =================================================
             // Diagnostic displacement correction
             // =================================================
 
-            scalar displacementCorrection =
-                RelativeIncrementNorm(
-                    deltaU,
-                    U
-                );
+            // Keep the result on the device; only the diagnostic scalar is read.
+            normrs.RelativeIncrementNorm(runtime, incr.ddeltaU, fem.dU,
+                                          normrs.dDisplacementCorrection);
+            scalar displacementCorrection = 0;
+            checkOpenCLError(clEnqueueReadBuffer(runtime.queue, normrs.dDisplacementCorrection,
+                                CL_TRUE, 0, sizeof(scalar), &displacementCorrection,
+                                0, nullptr, nullptr), "Read relative displacement correction");
 
             std::cout
                 << "          relative |dU| = "
@@ -2788,13 +3163,7 @@ void SolveNonlinearProblem(
         scalar maxDisplacement =
             static_cast<scalar>(0);
 
-        for (scalar value : U) {
-            maxDisplacement =
-                std::max(
-                    maxDisplacement,
-                    std::abs(value)
-                );
-        }
+        redct.DeviceMaxAbs(runtime, fem.dU, &maxDisplacement, normrs.dMaxDisplacement);
 
         std::cout
             << "Load step complete."
@@ -2802,6 +3171,9 @@ void SolveNonlinearProblem(
             << maxDisplacement
             << '\n';
     }
+    checkOpenCLError(clEnqueueReadBuffer(runtime.queue, fem.dU, CL_TRUE, 0,
+                        static_cast<size_t>(ndof) * sizeof(scalar), solution.data(),
+                        0, nullptr, nullptr), "Read final FEM displacement");
 }
 
 
@@ -2844,10 +3216,8 @@ void DestroyFEMOpenCL(FEMOpenCL& fem)
         );
 
 
-    if (fem.dKvalues)
-        clReleaseMemObject(
-            fem.dKvalues
-        );
+    if (fem.dFext) clReleaseMemObject(fem.dFext);
+    if (fem.dFixedMask) clReleaseMemObject(fem.dFixedMask);
 
     if (fem.dFint)
         clReleaseMemObject(
@@ -2866,6 +3236,10 @@ void DestroyFEMOpenCL(FEMOpenCL& fem)
             fem.kCommit
         );
 
+    for (cl_kernel kernel : {fem.kIntegrateAssemble, fem.kBuildResidual,
+                            fem.kApplyMatrixBC, fem.kApplyResidualBC, fem.kUpdateDisplacement})
+        if (kernel) clReleaseKernel(kernel);
+
     if (fem.program)
         clReleaseProgram(
             fem.program
@@ -2874,22 +3248,31 @@ void DestroyFEMOpenCL(FEMOpenCL& fem)
     fem = FEMOpenCL{};
 }
 
+
+void DestroyResidualIncrement(ResidualIncrementOpenCL& incr){
+	if (incr.dResidual){
+		clReleaseMemObject(incr.dResidual);
+	};
+
+	if (incr.ddeltaU){
+		clReleaseMemObject(incr.ddeltaU);
+	};
+
+	if (incr.ResidualVector){
+		clReleaseMemObject(incr.ResidualVector);
+	};
+	incr = ResidualIncrementOpenCL{};
+
+};
+
 void DestroyPCGOpenCL(
-    PCGOpenCL& pcg)
+    PCGOpenCL& pcg, const OpenCLRuntime& runtime)
 {
+    DestroyPCGFlags(runtime, pcg.flagHandler);
     // ========================================================
     // Buffers
     // ========================================================
 
-    if (pcg.dB)
-        clReleaseMemObject(
-            pcg.dB
-        );
-
-    if (pcg.dX)
-        clReleaseMemObject(
-            pcg.dX
-        );
 
     if (pcg.dR)
         clReleaseMemObject(
@@ -2921,10 +3304,10 @@ void DestroyPCGOpenCL(
             pcg.dInvDiag
         );
 
-    if (pcg.dPartial)
-        clReleaseMemObject(
-            pcg.dPartial
-        );
+    for (cl_mem buffer : {pcg.dReduceA, pcg.dReduceB, pcg.dRho, pcg.dPAP,
+                          pcg.dRhoNew, pcg.dRNormSquared, pcg.dBNormSquared,
+                          pcg.dAlpha, pcg.dBeta, pcg.dIterationFlags})
+        if (buffer) clReleaseMemObject(buffer);
 
     // ========================================================
     // Kernels
@@ -2970,6 +3353,10 @@ void DestroyPCGOpenCL(
             pcg.kDot
         );
 
+    for (cl_kernel kernel : {pcg.kComputeAlpha, pcg.kComputeBeta, pcg.kSetRhoRhoNew,
+                            pcg.kReduceSum, pcg.kSetFlags})
+        if (kernel) clReleaseKernel(kernel);
+
     // ========================================================
     // Program / queue / context
     // ========================================================
@@ -2980,10 +3367,7 @@ void DestroyPCGOpenCL(
         );
 
 
-    /*
-        Since InitializePCGOpenCL called
-        CreateContextDevice(), PCG owns this context.
-    */
+    // The caller owns the shared runtime, matrix and increment buffers.
 
 
     pcg = PCGOpenCL{};
@@ -2992,6 +3376,8 @@ void DestroyPCGOpenCL(
 void DestroyOpenCL(
     OpenCLRuntime& runtime)
 {
+    if (runtime.queue) checkOpenCLError(clFinish(runtime.queue), "Finish OpenCL cleanup");
+    runtime.viennaCLContext.reset();
     if (runtime.queue)
         clReleaseCommandQueue(
             runtime.queue
@@ -3018,13 +3404,11 @@ void DestroySparseMatrix(SparseMatrixOpenCL& mat){
 				mat.dColIdx
         );
 
-    if (mat.dValues)
+    if (mat.dKvalues)
         clReleaseMemObject(
-				mat.dValues
+				mat.dKvalues
         );
 
-	mat = SparseMatrixOpenCL{};
+    mat = SparseMatrixOpenCL{};
 
 };
-
-

@@ -81,11 +81,13 @@ Mesh CreateRectangularMesh(scalar L,scalar H,scalar h){
 
     return mesh;
 }
+
 std::vector<index_t>
 CreateDirichletDofs(const Mesh& mesh)
 {
     std::vector<index_t> fixed;
 
+	//fixed at y = 0, y = H
     for (index_t node = 0; node < mesh.numNodes; ++node)
     {
         index_t row = node / mesh.Nx;
@@ -105,21 +107,64 @@ CreateDirichletDofs(const Mesh& mesh)
     return fixed;
 }
 
+//std::vector<index_t>
+//CreateDirichletDofsVerification(const Mesh& mesh)
+//{
+//    std::vector<index_t> fixed;
+//	//fixing U_X at x = 0
+//
+//    for (index_t node = 0; node < mesh.numNodes; ++node)
+//    {
+//		index_t column = node % mesh.Nx;
+//
+//		bool left = (column == 0);
+//
+//        if (left) {
+//    		fixed.push_back(2 * node);
+//        }
+//    }
+//
+//    return fixed;
+//}
 
-    //index_t n;
+std::vector<index_t>
+CreateDirichletDofsVerification(
+    const Mesh& mesh)
+{
+    std::vector<index_t> fixedDofs;
 
-    //std::vector<index_t> rowPtr;
-    //std::vector<index_t> colIdx;
+    fixedDofs.reserve(
+        static_cast<size_t>(mesh.Ny) + 1
+    );
 
-    ///*
-    //    For every element and every local Ke(i,j),
-    //    store the corresponding CSR values[] index.
+    for (index_t j = 0;
+         j < mesh.Ny;
+         ++j)
+    {
+        const index_t node =
+            j * mesh.Nx;
 
-    //    layout:
+        const index_t ux =
+            2 * node;
 
-    //    map[e*64 + i*8 + j]
-    //*/
-    //std::vector<index_t> elementMap;
+        fixedDofs.push_back(ux);
+    }
+
+//bottom left constraintment
+    const index_t bottomLeftNode =
+        0;
+
+    const index_t uy =
+        2 * bottomLeftNode + 1;
+
+    fixedDofs.push_back(uy);
+
+    return fixedDofs;
+}
+
+
+
+
 
 
 CSRTopologyRectangle CreateStructuredCSRTopologyRectangle(
@@ -309,38 +354,45 @@ CSRTopologyRectangle CreateStructuredCSRTopologyRectangle(
 std::vector<scalar>
 CreateExternalForce(
     const Mesh& mesh,
-    scalar tractionPerLength)
+    scalar traction,
+    VerticalBoundary boundary)
 {
     std::vector<scalar> F(
         mesh.numDofs,
-        0.0f
+        static_cast<scalar>(0)
     );
 
-    /*
-        Left boundary contains Ny-1 edges.
-    */
+    const index_t column =
+        (
+            boundary
+            ==
+            VerticalBoundary::Left
+        )
+        ?
+        0
+        :
+        mesh.Nx - 1;
 
     for (index_t j = 0;
          j < mesh.Ny - 1;
          ++j)
     {
-        index_t n0 =
-            j * mesh.Nx;
+        const index_t n0 =
+            j * mesh.Nx
+            +
+            column;
 
-        index_t n1 =
-            (j + 1) * mesh.Nx;
+        const index_t n1 =
+            (j + 1) * mesh.Nx
+            +
+            column;
 
-        /*
-            Exact 2-node line integration for
-            constant traction.
-        */
-
-        scalar f =
-            tractionPerLength
+        const scalar f =
+            traction
             *
             mesh.h
             *
-            0.5f;
+            static_cast<scalar>(0.5);
 
         F[2*n0] += f;
         F[2*n1] += f;
@@ -348,3 +400,140 @@ CreateExternalForce(
 
     return F;
 }
+
+
+void AnalyticalSolveRectangle(
+    const Mesh& mesh,
+    const Material& material,
+    const scalar traction,
+    std::vector<scalar>& solvedU)
+{
+    solvedU.assign(
+        mesh.numDofs,
+        static_cast<scalar>(0)
+    );
+
+    const scalar E =
+        material.E;
+
+    const scalar nu =
+        material.nu;
+
+    const scalar sigmaY =
+        material.yieldStress;
+
+    const scalar H =
+        material.hardening;
+
+    scalar eps_x;
+    scalar eps_y;
+
+    // ========================================================
+    // Elastic regime
+    // ========================================================
+
+    if (std::abs(traction) <= sigmaY)
+    {
+        eps_x =
+            traction / E;
+
+        eps_y =
+            -nu
+            *
+            traction
+            /
+            E;
+    }
+
+    // ========================================================
+    // Monotonic elastoplastic regime
+    //
+    // Assume positive uniaxial tension for the initial test.
+    // ========================================================
+
+    else
+    {
+        if (traction < static_cast<scalar>(0))
+        {
+            throw std::runtime_error(
+                "Initial analytical verification routine "
+                "assumes monotonic positive tension."
+            );
+        }
+
+        if (H <= static_cast<scalar>(0))
+        {
+            throw std::runtime_error(
+                "Analytical hardening test requires H > 0."
+            );
+        }
+
+        const scalar alpha =
+            (
+                traction
+                -
+                sigmaY
+            )
+            /
+            H;
+
+        // elastic + plastic axial strain
+        eps_x =
+            traction / E
+            +
+            alpha;
+
+        // elastic Poisson strain
+        // +
+        // J2 plastic incompressibility
+        eps_y =
+            -nu
+            *
+            traction
+            /
+            E
+            -
+            static_cast<scalar>(0.5)
+            *
+            alpha;
+    }
+
+    // ========================================================
+    // Generate exact nodal field
+    // ========================================================
+
+    for (index_t node = 0;
+         node < mesh.numNodes;
+         ++node)
+    {
+        const scalar x =
+            mesh.nodes[node].x;
+
+        const scalar y =
+            mesh.nodes[node].y;
+
+        solvedU[2*node] =
+            eps_x * x;
+
+        solvedU[2*node + 1] =
+            eps_y * y;
+    }
+}
+
+
+
+void SaveSolution(std::ofstream& File, const Mesh& mesh, std::vector<scalar> &U, std::string SolutionName){
+ 	if (!File.is_open()){
+		std::cout << "SaveSolution File not open\n";
+		std::exit(1);
+ 	}
+
+	File << "L = " << mesh.L << "\n" << "H = " << mesh.H << "\n" << "Nx = " << mesh.Nx << "\nNy = " << mesh.Ny << "\n";
+        for (index_t node = 0;node < mesh.numNodes;++node)
+        {
+            File << U[2*node] << "\t" << U[2*node + 1] << '\n';
+    }
+
+};
+
+

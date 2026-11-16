@@ -12,3 +12,110 @@ $\sigma_y(q*)$: Yield stress function (Nm$^{-2}$)\\\\
 $f(\boldsymbol \sigma, q*) \le 0$: Yield criteria function. \\\\
 $ \boldsymbol {\dot \varepsilon^p}$: Plastic flow rate\\\\
 $\dot \lambda $ Plastic multiplier\\\\
+
+
+\begin{equation}
+    \bm{\boldsymbol \sigma}_{n+1}^{tr} = \bm{\boldsymbol \sigma}_n + \bm{D} : d\bm{\boldsymbol \varepsilon}
+\end{equation}
+The true stress update at state $n+1$ accounting for plastic strain is:
+\begin{equation}
+    \bm{\boldsymbol \sigma}_{n+1} = \bm{\boldsymbol \sigma}_n + \bm{D} : (d\bm{\boldsymbol \varepsilon} - d\bm{\boldsymbol \varepsilon}^p)
+\end{equation}
+\begin{equation}
+    \bm{\boldsymbol \sigma}_{n+1} = \bm{\boldsymbol \sigma}_{n+1}^{tr} - d\lambda \bm{D} : \frac{\partial F}{\partial \bm{\boldsymbol \sigma}_{n+1}}
+\end{equation}
+
+\begin{equation}
+    F(\bm{\boldsymbol \sigma}_{n+1}, \bar{\varepsilon}_{n+1}^p) = 0
+\end{equation}
+\begin{equation}
+    F_{n+1} \approx F^{tr} + \frac{\partial F}{\partial \bm{\boldsymbol \sigma}} : d\bm{\boldsymbol \sigma} + \frac{\partial F}{\partial \bar{\varepsilon}^p} d\bar{\varepsilon}^p = 0
+\end{equation}
+
+\begin{equation}
+    d\bm{\boldsymbol \sigma} = -d\lambda \bm{D} : \frac{\partial F}{\partial \bm{\boldsymbol \sigma}}
+\end{equation}
+For Von Mises ($J_2$) plasticity, the internal hardening evolution scales directly with the multiplier:
+\begin{equation}
+    d\bar{\varepsilon}^p = d\lambda
+\end{equation}
+\begin{equation}
+    \frac{\partial F}{\partial \bar{\varepsilon}^p} = -H
+\end{equation}
+
+\begin{equation}
+    F^{tr} - d\lambda \left( \frac{\partial F}{\partial \bm{\boldsymbol \sigma}} : \bm{D} : \frac{\partial F}{\partial \bm{\boldsymbol \sigma}} \right) - d\lambda H = 0
+\end{equation}
+\begin{equation}
+    d\lambda = \frac{F^{tr}}{\frac{\partial F}{\partial \bm{\boldsymbol \sigma}} : \bm{D} : \frac{\partial F}{\partial \bm{\boldsymbol \sigma}} + H}
+\end{equation}
+
+\begin{equation}
+    d\lambda = \frac{\boldsymbol \sigma_{eq}^{tr}-\boldsymbol \sigma_{y,n}}{\frac{\partial F}{\partial \bm{\boldsymbol \sigma}} : \bm{D} : \frac{\partial F}{\partial \bm{\boldsymbol \sigma}} + H}
+\end{equation}
+
+
+
+
+__kernel void L2NormParallel(
+    __global const scalar* x,
+    __global scalar* group_results,
+    __local scalar* local_scratch,
+    const unsigned int N)
+{
+    int global_id = get_global_id(0);
+    int local_id = get_local_id(0);
+    int local_size = get_local_size(0);
+    int group_id = get_group_id(0);
+
+    // 1. Accumulate squared values into local memory (handles arbitrary N sizes)
+    scalar sum = 0.0;
+    if (global_id < N) {
+        scalar v = x[global_id];
+        sum = v * v;
+    }
+    local_scratch[local_id] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int stride = local_size / 2; stride > 0; stride /= 2) {
+        if (local_id < stride) {
+            local_scratch[local_id] += local_scratch[local_id + stride];
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (local_id == 0) {
+        group_results[group_id] = local_scratch[0];
+    }
+
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

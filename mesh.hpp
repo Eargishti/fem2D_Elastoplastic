@@ -6,6 +6,10 @@ struct Node {
     scalar y;
 };
 
+enum class VerticalBoundary {
+	Left,
+	Right
+};
  
 
 struct Q4Element {
@@ -110,31 +114,6 @@ const Material steel_mpaunits =  {
 }; 
 
 
-
-
-
-
-
-struct CSRTopologyRectangle{
-    index_t n;
-
-    std::vector<index_t> rowPtr;
-    std::vector<index_t> colIdx;
-
-    /*
-        For every element and every local Ke(i,j),
-        store the corresponding CSR values[] index.
-
-        layout:
-
-        map[e*64 + i*8 + j]
-		not needed for simple rectangular mesh
-    */
- //   std::vector<index_t> elementMap;
-};
-
-
-
 struct PlasticState {
     /*
         3-D symmetric plastic strain tensor stored as:
@@ -158,13 +137,24 @@ Mesh CreateRectangularMesh(
 
 std::vector<index_t> CreateDirichletDofs(const Mesh& mesh);
 
+std::vector<index_t>
+CreateDirichletDofsVerification(
+    const Mesh& mesh);
 
 CSRTopologyRectangle CreateStructuredCSRTopologyRectangle(const Mesh& mesh);
 //CSRTopologyRectangle CreateCSRTopologyRectangle(const Mesh& mesh);
 
 
-std::vector<scalar>CreateExternalForce( const Mesh& mesh, scalar tractionPerLength);
+std::vector<scalar>CreateExternalForce( const Mesh& mesh, scalar tractionPerLength, VerticalBoundary boundary);
 
+
+void AnalyticalSolveRectangle(
+    const Mesh& mesh,
+    const Material& material,
+    const scalar traction,
+    std::vector<scalar>& solvedU);
+
+void SaveSolution(std::ofstream& File, const Mesh& mesh, std::vector<scalar> &U, std::string SolutionName);
 
 
 

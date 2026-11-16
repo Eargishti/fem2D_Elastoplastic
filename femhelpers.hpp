@@ -1,4 +1,8 @@
+#pragma once
+
 #include "mesh.hpp"
+#include "sparse_solver.hpp"
+
 
 
 struct FEMOpenCL {
@@ -8,12 +12,24 @@ struct FEMOpenCL {
     cl_kernel kIntegrateAssemble = nullptr;
     cl_kernel kZero              = nullptr;
     cl_kernel kCommit            = nullptr;
+    cl_kernel kBuildResidual     = nullptr;
+	cl_kernel kApplyMatrixBC	 = nullptr;
+	cl_kernel kApplyResidualBC	 = nullptr;
+	cl_kernel kUpdateDisplacement = nullptr;
+
+	
 
     // Mesh topology
     cl_mem dElementDofs   = nullptr;
     cl_mem dElementColors = nullptr;
 
+
     cl_mem dU = nullptr;
+	//NEW ONES v
+	cl_mem dFext = nullptr;
+	cl_mem dFixedMask = nullptr;
+    cl_mem dFint    = nullptr;
+	//NEW ONES^
 
     // Plasticity state
     cl_mem dEpCommitted    = nullptr;
@@ -22,9 +38,8 @@ struct FEMOpenCL {
     cl_mem dEpTrial        = nullptr;
     cl_mem dAlphaTrial     = nullptr;
 
-    // Global system
-    cl_mem dKvalues = nullptr;
-    cl_mem dFint    = nullptr;
+
+    //cl_mem dKvalues = nullptr;
 
     index_t numElements    = 0;
     index_t numDofs        = 0;
@@ -35,8 +50,10 @@ struct FEMOpenCL {
 
     size_t systemLocalSize   = 0;
     size_t systemGlobalSize  = 0;
-};
 
+	size_t rightHandVectorGlobalSize = 0;
+
+};
 
 
 
@@ -47,25 +64,34 @@ std::vector<index_t> FlattenElementDofs(const Mesh& mesh);
 std::vector<index_t> FlattenElementColors(const Mesh& mesh);
 
 
+// Consumes mesh.elements after uploading its DOFs/colors. Mesh dimensions and
+// nodes remain available for analytical solutions and output.
 FEMOpenCL InitializeFEMOpenCL(
     const OpenCLRuntime& runtime,
 	SparseMatrixOpenCL& mat,
-    const Mesh& mesh,
-    const CSRTopologyRectangle& csr);
+	ResidualIncrementOpenCL& incr,
+	const std::vector<scalar>& externalForce,
+	const std::vector<index_t>& fixedDofs,
+    Mesh& mesh,
+	const Material& material);
 
-void ApplyDirichletBC(const CSRTopologyRectangle& csr,const std::vector<index_t>& fixedDofs,std::vector<scalar>& values,std::vector<scalar>& residual);
-
-
-
-
-void UploadFEMDisplacement(
+void ApplyDirichletBC(
     const OpenCLRuntime& runtime,
     FEMOpenCL& fem,
-    const std::vector<scalar>& U);
+    SparseMatrixOpenCL& sparse);
+
+
+
+
+//void UploadFEMDisplacement(
+//    const OpenCLRuntime& runtime,
+//    FEMOpenCL& fem,
+//    const std::vector<scalar>& U);
 
 void IntegrateElementsAssembleColor(
     const OpenCLRuntime& runtime,
 	SparseMatrixOpenCL& mat,
+	ResidualIncrementOpenCL& incr,
     FEMOpenCL& fem,
     const Mesh& mesh,
     const Material& material);
@@ -73,6 +99,7 @@ void IntegrateElementsAssembleColor(
 void ZeroFEMGlobalSystem(
     const OpenCLRuntime& runtime,
 	SparseMatrixOpenCL& mat,
+	ResidualIncrementOpenCL& incr,
     FEMOpenCL& fem);
 
 
@@ -83,22 +110,18 @@ void ReadFEMGlobalSystem(
     std::vector<scalar>& Kvalues,
     std::vector<scalar>& Fint);
 
-scalar L2Norm(const std::vector<scalar>& x);
-
-scalar L2NormScalar(const std::vector<scalar>& x);
 
 
-scalar RelativeIncrementNorm(
-    const std::vector<scalar>& dU,
-    const std::vector<scalar>& U);
+//scalar RelativeIncrementNorm(
+//    const std::vector<scalar>& dU,
+//    const std::vector<scalar>& U);
 
 void BuildResidual(
-    const std::vector<scalar>& externalForce,
-    const std::vector<scalar>& internalForce,
-    scalar loadFactor,
-    std::vector<scalar>& residual);
+    const OpenCLRuntime& runtime,
+    FEMOpenCL& fem,
+    scalar loadFactor);
 
-
+//wrapper
 
 void EvaluateFEMSystem(
     const OpenCLRuntime& runtime,
@@ -106,13 +129,17 @@ void EvaluateFEMSystem(
     FEMOpenCL& fem,
     const Mesh& mesh,
     const Material& material,
-    const std::vector<scalar>& U,
-    std::vector<scalar>& Kvalues,
-    std::vector<scalar>& Fint);
+	ResidualIncrementOpenCL incr);
+
 
 void CommitFEMState(
     const OpenCLRuntime& runtime,
     FEMOpenCL& fem);
+
+void UpdateFEMDisplacement(
+	    const OpenCLRuntime& runtime,
+	    FEMOpenCL& fem,
+	    cl_mem dDeltaU);
 
 void SolveNonlinearProblem(
     const OpenCLRuntime& runtime,
@@ -121,13 +148,14 @@ void SolveNonlinearProblem(
     PCGOpenCL& pcg,
 
     const Mesh& mesh,
-    const CSRTopologyRectangle& csr,
     const Material& material,
 
-    const std::vector<scalar>& externalForce,
-    const std::vector<index_t>& fixedDofs,
+    //const std::vector<scalar>& externalForce,
+    //const std::vector<index_t>& fixedDofs,
 
-    std::vector<scalar>& U,
+    //std::vector<scalar>& U,
+	std::vector<scalar>& solution,
+	ResidualIncrementOpenCL& incr,
 
     index_t numLoadSteps,
     index_t maxNewtonIterations,
@@ -135,21 +163,18 @@ void SolveNonlinearProblem(
     scalar newtonTolerance,
     scalar pcgTolerance,
 
-    index_t maxPCGIterations);
-
-void AnalyticalSolve(const Mesh& mesh, const CSRTopologyRectangle& csr, const Material& material,
-    const std::vector<scalar>& externalForce,
-    const std::vector<index_t>& fixedDofs,
-    std::vector<scalar>& U);
+    index_t maxPCGIterations,
+	index_t checkEveryPCGIteration,
+    LinearSolverBackend linearSolver = LinearSolverBackend::CustomPCG);
 
 void DestroyFEMOpenCL(FEMOpenCL& fem);
 
+void DestroyResidualIncrement(ResidualIncrementOpenCL& incr);
+
 
 void DestroyPCGOpenCL(
-    PCGOpenCL& pcg);
+    PCGOpenCL& pcg, const OpenCLRuntime& runtime);
+
+void DestroySparseMatrix(SparseMatrixOpenCL& mat);
 
 void DestroyOpenCL(OpenCLRuntime& runtime);
-
-
-void SaveSolution(std::vector<scalar>& U, const Mesh& mesh, std::ofstream& outfile);
-

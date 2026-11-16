@@ -1,9 +1,22 @@
 #include "femhelpers.hpp"
 
 
-int main()
+int main(int argc, char** argv)
 {
+    OpenCLRuntime runtime{};
+    SparseMatrixOpenCL mat{};
+    ResidualIncrementOpenCL incr{};
+    PCGOpenCL pcg{};
+    FEMOpenCL fem{};
+    const auto cleanup = [&] {
+        DestroyPCGOpenCL(pcg, runtime);
+        DestroyFEMOpenCL(fem);
+        DestroyResidualIncrement(incr);
+        DestroySparseMatrix(mat);
+        DestroyOpenCL(runtime);
+    };
     try {
+        const auto linearSolver = ParseLinearSolverBackend(argc, argv);
 
         // ====================================================
         // Mesh
@@ -32,13 +45,6 @@ int main()
         Material SelectedMaterial = steel_mpaunits;
 
 
-        CSRTopologyRectangle csr =
-            CreateStructuredCSRTopologyRectangle(
-                mesh
-            );
-
-		std::cout << "Succesfully Created CSR topology map" << std::endl;
-
         std::vector<index_t>
             fixedDofs = CreateDirichletDofs(mesh);
 
@@ -57,14 +63,15 @@ int main()
             externalForce =
                 CreateExternalForce(
                     mesh,
-                    traction
+                    traction,
+                    VerticalBoundary::Left
                 );
 
         // ====================================================
         // Shared OpenCL runtime
         // ====================================================
 
-        OpenCLRuntime runtime =
+        runtime =
             InitializeOpenCL();
 
 		std::cout << "Succesfully Initialized OpenCLRuntime"  << std::endl;
@@ -73,13 +80,20 @@ int main()
         // Persistent FEM resources
         // ====================================================
 
-		SparseMatrixOpenCL mat{};
-        FEMOpenCL fem =
+        {
+            const auto csr = CreateStructuredCSRTopologyRectangle(mesh);
+            InitializeSparseSystemOpenCL(runtime, mat, incr, csr);
+        } // Upload-only CSR arrays are freed before FEM initialization.
+
+        fem =
             InitializeFEMOpenCL(
                 runtime,
 				mat,
+                incr,
+                externalForce,
+                fixedDofs,
                 mesh,
-                csr
+                SelectedMaterial
             );
 		std::cout << "Succesfully Initialized FEMOpenCL with " << fem.numDofs << " dofs  and " << std::endl;
 
@@ -90,22 +104,7 @@ int main()
         // Persistent PCG resources
         // ====================================================
 
-        PCGOpenCL pcg =
-            InitializePCGOpenCL(
-                runtime,
-				mat,
-                csr.n,
-                csr.rowPtr,
-                csr.colIdx
-            );
-
-		std::cout << "Succesfully Initialized PCGOpenCL"  << std::endl;
-
-        ConfigurePersistentPCGKernelArguments(
-            pcg, mat
-        );
-
-		std::cout << "Succesfully Configured Perisistent PCG kernel arguments"  << std::endl;
+        // Solver workspace is initialized on demand by SolveNonlinearProblem.
 
         // ====================================================
         // Solution
@@ -120,13 +119,10 @@ int main()
             pcg,
 
             mesh,
-            csr,
             SelectedMaterial,
 
-            externalForce,
-            fixedDofs,
-
             U,
+            incr,
 
             20,          // load increments
             55,          // max Newton iterations
@@ -139,7 +135,9 @@ int main()
                 1e-7
             ),
 
-            5000         // max PCG iterations
+            5000,        // max PCG iterations
+            72,          // custom PCG host convergence check interval
+            linearSolver
         );
 
         // ====================================================
@@ -169,23 +167,14 @@ int main()
         // Cleanup
         // ====================================================
 
-        DestroyFEMOpenCL(
-            fem
-        );
-
-        DestroyPCGOpenCL(
-            pcg
-        );
-
-        DestroyOpenCL(
-            runtime
-        );
+        cleanup();
     }
 
     catch (
         const std::exception& e
     )
     {
+        cleanup();
         std::cerr
             << "\nFatal error: "
             << e.what()
