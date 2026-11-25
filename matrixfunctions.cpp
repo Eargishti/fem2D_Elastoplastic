@@ -1385,12 +1385,30 @@ void AllocateFlags(const OpenCLRuntime& runtime, PCGFlagCallBackHandler& flagHan
 
 #if HAS_SVM_COMPILE_TIME
 
+    cl_device_svm_capabilities svmCaps = 0;
+    err = clGetDeviceInfo(runtime.device, CL_DEVICE_SVM_CAPABILITIES,
+                          sizeof(svmCaps), &svmCaps, nullptr);
+    // OpenCL 1.x devices can share the ordinary buffer implementation.
+    if (err != CL_INVALID_VALUE) checkOpenCLError(err, "clGetDeviceInfo SVM");
+
+    // Report device support even when SVM is not requested for this allocation.
+	
+//CL_DEVICE_NON_UNIFORM_WORK_GROUP_SUPPORT
+    
+
+    const auto printSVMSupport = [svmCaps](SVMType type, const char* name) {
+        const auto requiredCaps = static_cast<cl_device_svm_capabilities>(type);
+        std::cout << name << " - "
+                  << ((svmCaps & requiredCaps) == requiredCaps ? "Supported" : "Not Supported")
+                  << '\n';
+    };
+    printSVMSupport(SVMType::COARSE_GRAIN_BUFFER, "COARSE_GRAIN_BUFFER");
+    printSVMSupport(SVMType::FINE_GRAIN_BUFFER, "FINE_GRAIN_BUFFER");
+    printSVMSupport(SVMType::FINE_GRAIN_BUFFER_ATOMICS, "FINE_GRAIN_BUFFER_ATOMICS");
+    printSVMSupport(SVMType::FINE_GRAIN_SYSTEM, "FINE_GRAIN_SYSTEM");
+    printSVMSupport(SVMType::FINE_GRAIN_SYSTEM_ATOMICS, "FINE_GRAIN_SYSTEM_ATOMICS");
+
     if (SVMDesired) {
-        cl_device_svm_capabilities svmCaps = 0;
-        err = clGetDeviceInfo(runtime.device, CL_DEVICE_SVM_CAPABILITIES,
-                              sizeof(svmCaps), &svmCaps, nullptr);
-        // OpenCL 1.x devices can share the ordinary buffer implementation.
-        if (err != CL_INVALID_VALUE) checkOpenCLError(err, "clGetDeviceInfo SVM");
         for (SVMType type : flagHandler.OrderOfDesiredSVM) {
             if (std::find(DefaultSVMOrder.begin(), DefaultSVMOrder.end(), type) == DefaultSVMOrder.end())
                 continue;

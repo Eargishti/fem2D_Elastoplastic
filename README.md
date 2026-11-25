@@ -13,7 +13,8 @@ make runfem
 `fem2Dquad` builds `femmain.cpp`. The separate verification entry point is
 available through `make verification2Dquad` and `make runverification`.
 Select the platform and device indices in `config.txt`; `RUSTICL_ENABLE=radeonsi
-clinfo -l` lists devices using the same environment as the run targets.
+clinfo -l` lists devices using the same environment as the run targets. For a brief version,
+you can simply call make runpilot
 
 ## Device-side solver
 

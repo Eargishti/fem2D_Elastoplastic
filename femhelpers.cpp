@@ -20,6 +20,11 @@ static const char* FEMKernelSource = R"CLC(
 
 #define SQRT3 SCALAR_C(1.7320508075688772)
 
+typedef struct{
+	scalar dNdx[4];
+	scalar dNdy[4];
+} ShapeGrads;
+
 // ============================================================
 // Small helpers
 // ============================================================
@@ -57,9 +62,36 @@ inline scalar von_mises(const scalar s[6])
     scalar ss = sx*sx + sy*sy + sz*sz + SCALAR_C(2.0) *
           (sxy*sxy + syz*syz + sxz*sxz);
 
-    return sqrt(SCALAR_C(1.5) * ss
-    );
+    return sqrt(SCALAR_C(1.5) * ss);
+
+	
 }
+
+
+inline scalar von_mises_with_deviatoric_stress(const scalar s[6], scalar dev[6])
+{
+    scalar mean = (s[0] + s[1] + s[2]) / SCALAR_C(3.0);
+
+    dev[0] = s[0] - mean;
+
+    dev[1] = s[1] - mean;
+
+    dev[2] = s[2] - mean;
+
+    dev[3] = s[3];
+    dev[4] = s[4];
+    dev[5] = s[5];
+
+    scalar ss = dev[0] * dev[0] + dev[1]* dev[1] + dev[2] * dev[2] + SCALAR_C(2.0) *
+          ( dev[3] * dev[3] + dev[4] * dev[4] + dev[5] * dev[5]);
+
+    return sqrt(SCALAR_C(1.5) * ss);
+
+}
+
+
+
+
 
 
 // ============================================================
@@ -141,7 +173,12 @@ inline void radial_return_3d(
 
     elastic_stress(E,nu,eps,epOld,trial);
 
-    scalar qTrial = von_mises(trial);
+	//we can find the deviatoric stress from this function
+	
+
+    scalar dev[6];
+    scalar qTrial = von_mises_with_deviatoric_stress(trial, dev);
+
 
     scalar currentYield = sigmaY0 + Hiso*alphaOld;
 
@@ -185,37 +222,6 @@ inline void radial_return_3d(
             +
             Hiso
         );
-
-    scalar mean =
-        (
-            trial[0]
-            +
-            trial[1]
-            +
-            trial[2]
-        )
-        /
-        SCALAR_C(3.0);
-
-    scalar dev[6];
-
-    dev[0] =
-        trial[0] - mean;
-
-    dev[1] =
-        trial[1] - mean;
-
-    dev[2] =
-        trial[2] - mean;
-
-    dev[3] =
-        trial[3];
-
-    dev[4] =
-        trial[4];
-
-    dev[5] =
-        trial[5];
 
     /*
         Plastic flow direction:
@@ -269,6 +275,114 @@ inline void radial_return_3d(
         sigma
     );
 }
+
+
+inline void sigma_only_radial_return_3d(
+    scalar E,
+    scalar nu,
+    scalar sigmaY0,
+    scalar Hiso,
+    const scalar eps[6],
+
+    const scalar epOld[6],
+    scalar alphaOld,
+
+    scalar sigma[6])
+{
+    scalar G = E /(SCALAR_C(2.0)*(SCALAR_C(1.0) + nu));
+
+    scalar trial[6];
+
+    elastic_stress(E,nu,eps,epOld,trial);
+
+	//we can find the deviatoric stress from this function
+	
+
+    scalar dev[6];
+    scalar qTrial = von_mises_with_deviatoric_stress(trial, dev);
+
+
+    scalar currentYield = sigmaY0 + Hiso*alphaOld;
+
+    scalar fTrial =
+        qTrial
+        -
+        currentYield;
+
+    // --------------------------------------------------------
+    // Elastic
+    // --------------------------------------------------------
+
+    if (fTrial <= SCALAR_C(0.0)) {
+
+        for (index_t i = 0;
+             i < 6;
+             ++i)
+        {
+            sigma[i] =
+                trial[i];
+        }
+        return;
+    }
+
+    // --------------------------------------------------------
+    // Plastic
+    // --------------------------------------------------------
+
+    scalar dlambda =
+        fTrial
+        /
+        (
+            SCALAR_C(3.0)*G
+            +
+            Hiso
+        );
+
+    /*
+        Plastic flow direction:
+
+            N = 3/2 s/q
+
+        tensor shear convention is being used.
+    */
+
+    scalar N[6];
+
+    scalar factor =
+        SCALAR_C(1.5) / qTrial;
+
+    for (index_t i = 0;
+         i < 6;
+         ++i)
+    {
+        N[i] =
+            factor * dev[i];
+    }
+
+    /*
+        Correct plastic strain.
+    */
+
+	scalar epNew[6];
+    for (index_t i = 0;
+         i < 6;
+         ++i)
+    {
+        epNew[i] =
+            epOld[i]
+            +
+            dlambda*N[i];
+    }
+
+    elastic_stress(
+        E,
+        nu,
+        eps,
+        epNew,
+        sigma
+    );
+}
+
 
 
 // ============================================================
@@ -336,8 +450,6 @@ inline void plane_stress_return(
     eps[5] = SCALAR_C(0.0);
 
     scalar sigma[6];
-    scalar epTemp[6];
-    scalar alphaTemp;
 
     /*
         Local scalar Newton solve for eps_zz.
@@ -351,7 +463,7 @@ inline void plane_stress_return(
          iteration < 15;
          ++iteration)
     {
-        radial_return_3d(
+        sigma_only_radial_return_3d(
             E,
             nu,
             sigmaY0,
@@ -359,9 +471,7 @@ inline void plane_stress_return(
             eps,
             epOld,
             alphaOld,
-            sigma,
-            epTemp,
-            &alphaTemp
+            sigma
         );
 
         scalar r =
@@ -458,6 +568,165 @@ inline void plane_stress_return(
         sigma[3];
 }
 
+inline void sigma_only_plane_stress_return(
+    scalar E,
+    scalar nu,
+    scalar sigmaY0,
+    scalar Hiso,
+
+    scalar exx,
+    scalar eyy,
+    scalar gxy,
+
+    const scalar epOld[6],
+    scalar alphaOld,
+
+    scalar sigma2D[3])
+{
+    scalar eps[6];
+
+    eps[0] = exx;
+    eps[1] = eyy;
+
+    /*
+        Initial elastic plane-stress estimate.
+    */
+
+    eps[2] =
+        -nu
+        /
+        (SCALAR_C(1.0) - nu)
+        *
+        (
+            exx
+            +
+            eyy
+        );
+
+    eps[3] =
+        SCALAR_C(0.5)*gxy;
+
+    eps[4] = SCALAR_C(0.0);
+    eps[5] = SCALAR_C(0.0);
+
+    scalar sigma[6];
+
+    /*
+        Local scalar Newton solve for eps_zz.
+
+        Requirement:
+
+            sigma_zz(eps_zz) = 0
+    */
+
+    for (index_t iteration = 0;
+         iteration < 15;
+         ++iteration)
+    {
+        sigma_only_radial_return_3d(
+            E,
+            nu,
+            sigmaY0,
+            Hiso,
+            eps,
+            epOld,
+            alphaOld,
+            sigma
+        );
+
+        scalar r =
+            sigma[2];
+
+        if (fabs(r)
+            <
+            1.0e-4f * sigmaY0)
+        {
+            break;
+        }
+
+        /*
+            Numerical derivative:
+
+                d sigma_zz / d eps_zz
+        */
+
+        scalar de = 1.0e-7f;
+
+        scalar epsPert[6];
+
+        for (index_t k = 0;
+             k < 6;
+             ++k)
+        {
+            epsPert[k] =
+                eps[k];
+        }
+
+        epsPert[2] += de;
+
+        scalar sigmaPert[6];
+        scalar epPert[6];
+        scalar alphaPert;
+
+        radial_return_3d(
+            E,
+            nu,
+            sigmaY0,
+            Hiso,
+            epsPert,
+            epOld,
+            alphaOld,
+            sigmaPert,
+            epPert,
+            &alphaPert
+        );
+
+        scalar derivative =
+            (
+                sigmaPert[2]
+                -
+                sigma[2]
+            )
+            /
+            de;
+
+        if (fabs(derivative)
+            <
+            1.0e-12f)
+        {
+            break;
+        }
+
+        eps[2] -=
+            r / derivative;
+    }
+
+    /*
+        Final state.
+    */
+
+    sigma_only_radial_return_3d(
+        E,
+        nu,
+        sigmaY0,
+        Hiso,
+        eps,
+        epOld,
+        alphaOld,
+        sigma);
+
+    sigma2D[0] =
+        sigma[0];
+
+    sigma2D[1] =
+        sigma[1];
+
+    sigma2D[2] =
+        sigma[3];
+}
+
+
+
 
 // ============================================================
 // Numerically consistent plane-stress tangent.
@@ -478,6 +747,7 @@ inline void plane_stress_return(
 // algorithmic tangent.
 // ============================================================
 
+
 inline void plane_stress_tangent(
     scalar E,
     scalar nu,
@@ -493,114 +763,54 @@ inline void plane_stress_tangent(
 
     const scalar sigmaBase[3],
 
-    scalar C[9])
+    scalar C[6])
 {
-    scalar epsBase[3];
-
-    epsBase[0] = exx;
-    epsBase[1] = eyy;
-    epsBase[2] = gxy;
-
     /*
         Dimensionless perturbation appropriate for strain.
     */
+    const scalar de = SCALAR_C(2.0e-6);
+    const scalar inv_de = SCALAR_C(1.0) / de;
 
-    const scalar de =    2.0e-6f;
-	//const scalar de = 1.0e-4f * fmaxf(fabs(eps[2]), 1.0e-4f)
+    scalar sigmaP[3];
 
-    for (index_t j = 0;
-         j < 3;
-         ++j)
-    {
-        scalar epsP[3];
+    // ========================================================
+    // Perturb exx (Column 0: C00, C10, C20)
+    // ========================================================
+    sigma_only_plane_stress_return(
+        E, nu, sigmaY0, Hiso,
+        exx + de, eyy, gxy,
+        epOld, alphaOld,
+        sigmaP);
 
-        epsP[0] =
-            epsBase[0];
+    C[0] = (sigmaP[0] - sigmaBase[0]) * inv_de; // C00
+    C[1] = (sigmaP[1] - sigmaBase[1]) * inv_de; // temporarily holds C10
+    C[2] = (sigmaP[2] - sigmaBase[2]) * inv_de; // temporarily holds C20
 
-        epsP[1] =
-            epsBase[1];
+    // ========================================================
+    // Perturb eyy (Column 1: C01, C11, C21)
+    // ========================================================
+    sigma_only_plane_stress_return(
+        E, nu, sigmaY0, Hiso,
+        exx, eyy + de, gxy,
+        epOld, alphaOld,
+        sigmaP);
 
-        epsP[2] =
-            epsBase[2];
+    C[1] = SCALAR_C(0.5) * (C[1] + (sigmaP[0] - sigmaBase[0]) * inv_de); // 0.5*(C10 + C01)
+    C[3] = (sigmaP[1] - sigmaBase[1]) * inv_de;                         // C11
+    C[4] = (sigmaP[2] - sigmaBase[2]) * inv_de;                         // temporarily holds C21
 
-        epsP[j] += de;
+    // ========================================================
+    // Perturb gxy (Column 2: C02, C12, C22)
+    // ========================================================
+    sigma_only_plane_stress_return(
+        E, nu, sigmaY0, Hiso,
+        exx, eyy, gxy + de,
+        epOld, alphaOld,
+        sigmaP);
 
-        scalar sigmaP[3];
-
-        scalar epDummy[6];
-        scalar alphaDummy;
-
-        plane_stress_return(
-            E,
-            nu,
-            sigmaY0,
-            Hiso,
-
-            epsP[0],
-            epsP[1],
-            epsP[2],
-
-            epOld,
-            alphaOld,
-
-            sigmaP,
-
-            epDummy,
-            &alphaDummy
-        );
-
-        for (index_t i = 0;
-             i < 3;
-             ++i)
-        {
-            C[i*3 + j] =
-                (
-                    sigmaP[i]
-                    -
-                    sigmaBase[i]
-                )
-                /
-                de;
-        }
-    }
-
-    /*
-        Small numerical asymmetry may occur due to
-        finite differencing.
-
-        Symmetrize because PCG requires symmetric K.
-    */
-
-    scalar c01 =
-        SCALAR_C(0.5)
-        *
-        (
-            C[1]
-            +
-            C[3]
-        );
-
-    scalar c02 =
-        SCALAR_C(0.5)
-        *
-        (
-            C[2]
-            +
-            C[6]
-        );
-
-    scalar c12 =
-        SCALAR_C(0.5)
-        *
-        (
-            C[5]
-            +
-            C[7]
-        );
-
-    C[1] = C[3] = c01;
-    C[2] = C[6] = c02;
-    C[5] = C[7] = c12;
+    C[2] = SCALAR_C(0.5) * (C[2] + (sigmaP[0] - sigmaBase[0]) * inv_de); // 0.5*(C20 + C02)
+    C[4] = SCALAR_C(0.5) * (C[4] + (sigmaP[1] - sigmaBase[1]) * inv_de); // 0.5*(C21 + C12)
+    C[5] = (sigmaP[2] - sigmaBase[2]) * inv_de;                         //C22
 }
 
 
@@ -621,7 +831,45 @@ inline void plane_stress_tangent(
 // to:
 //
 // [eps_xx, eps_yy, gamma_xy]
+//
+//
+//
+// 
 // ============================================================
+
+
+//we can ignore making B altogether
+
+
+inline void make_dN(
+	scalar xi,
+	scalar eta,
+	scalar hx,
+	scalar hy,
+	ShapeGrads *g){
+
+	const scalar cx = SCALAR_C(0.5) / hx;
+	const scalar cy = SCALAR_C(0.5) / hy;
+	//g->
+	//scalar dNdx[4];
+	//scalar dNdy[4];
+	
+	const scalar one_m_eta = SCALAR_C(1.0) - eta;
+	const scalar one_p_eta = SCALAR_C(1.0) + eta;
+	const scalar one_m_xi =  SCALAR_C(1.0) - xi;
+	const scalar one_p_xi = SCALAR_C(1.0) + xi;
+	g->dNdx[0] = - cx * one_m_eta;
+	g->dNdx[1] =   cx * one_m_eta;
+	g->dNdx[2] =   cx * one_p_eta;
+	g->dNdx[3] = - cx * one_p_eta;
+
+	g->dNdy[0] = - cy * one_m_xi;
+	g->dNdy[1] = - cy * one_p_xi;
+	g->dNdy[2] =   cy * one_p_xi;
+	g->dNdy[3] =   cy * one_m_xi;
+
+
+};
 
 inline void make_B(
     scalar xi,
@@ -712,32 +960,25 @@ inline void make_B(
 }
 
 inline void computeFint(
-    const scalar B[24],
+    const ShapeGrads *g,
     const scalar sigma[3],
     const scalar weight,
     scalar fint[8])
 {
-    for (index_t i = 0;
-         i < 8;
-         ++i)
+    const scalar s0 = sigma[0] * weight;
+    const scalar s1 = sigma[1] * weight;
+    const scalar s2 = sigma[2] * weight;
+
+    for (index_t a = 0; a < 4; ++a)
     {
-        scalar value =
-            (scalar)0;
+        const scalar nx = g->dNdx[a];
+        const scalar ny = g->dNdy[a];
 
-        for (index_t a = 0;
-             a < 3;
-             ++a)
-        {
-            value +=
-                B[a*8 + i]
-                *
-                sigma[a];
-        }
-
-        fint[i] +=
-            value * weight;
+        fint[2*a]     += nx * s0 + ny * s2;
+        fint[2*a + 1] += ny * s1 + nx * s2;
     }
 }
+
 
 inline void computeKe(
     const scalar B[24],
@@ -779,6 +1020,99 @@ inline void computeKe(
     }
 }
 
+inline void computeKe_sym(
+		const ShapeGrads *g,
+		const scalar C[6],
+		const scalar weight,
+		scalar Ke[36]){
+	const scalar* dNdx = g->dNdx;
+	const scalar* dNdy = g->dNdy;
+   
+	   //Ke[0]  += weight * (C[0]*dNdx[0]*dNdx[0] + C[2]*dNdx[0]*dNdy[0] + C[2]*dNdy[0]*dNdx[0] + C[5]*dNdy[0]*dNdy[0]);
+	   //Ke[1]  += weight * (C[1]*dNdx[0]*dNdy[0] + C[2]*dNdx[0]*dNdx[0] + C[4]*dNdy[0]*dNdy[0] + C[5]*dNdy[0]*dNdx[0]);
+	   //Ke[2]  += weight * (C[0]*dNdx[0]*dNdx[1] + C[2]*dNdx[0]*dNdy[1] + C[2]*dNdy[0]*dNdx[1] + C[5]*dNdy[0]*dNdy[1]);
+	   //Ke[3]  += weight * (C[1]*dNdx[0]*dNdy[1] + C[2]*dNdx[0]*dNdx[1] + C[4]*dNdy[0]*dNdy[1] + C[5]*dNdy[0]*dNdx[1]);
+	   //Ke[4]  += weight * (C[0]*dNdx[0]*dNdx[2] + C[2]*dNdx[0]*dNdy[2] + C[2]*dNdy[0]*dNdx[2] + C[5]*dNdy[0]*dNdy[2]);
+	   //Ke[5]  += weight * (C[1]*dNdx[0]*dNdy[2] + C[2]*dNdx[0]*dNdx[2] + C[4]*dNdy[0]*dNdy[2] + C[5]*dNdy[0]*dNdx[2]);
+	   //Ke[6]  += weight * (C[0]*dNdx[0]*dNdx[3] + C[2]*dNdx[0]*dNdy[3] + C[2]*dNdy[0]*dNdx[3] + C[5]*dNdy[0]*dNdy[3]);
+	   //Ke[7]  += weight * (C[1]*dNdx[0]*dNdy[3] + C[2]*dNdx[0]*dNdx[3] + C[4]*dNdy[0]*dNdy[3] + C[5]*dNdy[0]*dNdx[3]);
+	   //
+	   //Ke[8]  += weight * (C[3]*dNdy[0]*dNdy[0] + C[4]*dNdy[0]*dNdx[0] + C[4]*dNdx[0]*dNdy[0] + C[5]*dNdx[0]*dNdx[0]);
+	   //Ke[9]  += weight * (C[1]*dNdy[0]*dNdx[1] + C[4]*dNdy[0]*dNdy[1] + C[2]*dNdx[0]*dNdx[1] + C[5]*dNdx[0]*dNdy[1]);
+	   //Ke[10] += weight * (C[3]*dNdy[0]*dNdy[1] + C[4]*dNdy[0]*dNdx[1] + C[4]*dNdx[0]*dNdy[1] + C[5]*dNdx[0]*dNdx[1]);
+	   //Ke[11] += weight * (C[1]*dNdy[0]*dNdx[2] + C[4]*dNdy[0]*dNdy[2] + C[2]*dNdx[0]*dNdx[2] + C[5]*dNdx[0]*dNdy[2]);
+	   //Ke[12] += weight * (C[3]*dNdy[0]*dNdy[2] + C[4]*dNdy[0]*dNdx[2] + C[4]*dNdx[0]*dNdy[2] + C[5]*dNdx[0]*dNdx[2]);
+	   //Ke[13] += weight * (C[1]*dNdy[0]*dNdx[3] + C[4]*dNdy[0]*dNdy[3] + C[2]*dNdx[0]*dNdx[3] + C[5]*dNdx[0]*dNdy[3]);
+	   //Ke[14] += weight * (C[3]*dNdy[0]*dNdy[3] + C[4]*dNdy[0]*dNdx[3] + C[4]*dNdx[0]*dNdy[3] + C[5]*dNdx[0]*dNdx[3]);
+	   //
+	   //
+	   //Ke[15] += weight * (C[0]*dNdx[1]*dNdx[1] + C[2]*dNdx[1]*dNdy[1] + C[2]*dNdy[1]*dNdx[1] + C[5]*dNdy[1]*dNdy[1]);
+	   //Ke[16] += weight * (C[1]*dNdx[1]*dNdy[1] + C[2]*dNdx[1]*dNdx[1] + C[4]*dNdy[1]*dNdy[1] + C[5]*dNdy[1]*dNdx[1]);
+	   //Ke[17] += weight * (C[0]*dNdx[1]*dNdx[2] + C[2]*dNdx[1]*dNdy[2] + C[2]*dNdy[1]*dNdx[2] + C[5]*dNdy[1]*dNdy[2]);
+	   //Ke[18] += weight * (C[1]*dNdx[1]*dNdy[2] + C[2]*dNdx[1]*dNdx[2] + C[4]*dNdy[1]*dNdy[2] + C[5]*dNdy[1]*dNdx[2]);
+	   //Ke[19] += weight * (C[0]*dNdx[1]*dNdx[3] + C[2]*dNdx[1]*dNdy[3] + C[2]*dNdy[1]*dNdx[3] + C[5]*dNdy[1]*dNdy[3]);
+	   //Ke[20] += weight * (C[1]*dNdx[1]*dNdy[3] + C[2]*dNdx[1]*dNdx[3] + C[4]*dNdy[1]*dNdy[3] + C[5]*dNdy[1]*dNdx[3]);
+	   //
+	   //Ke[21] += weight * (C[3]*dNdy[1]*dNdy[1] + C[4]*dNdy[1]*dNdx[1] + C[4]*dNdx[1]*dNdy[1] + C[5]*dNdx[1]*dNdx[1]);
+	   //Ke[22] += weight * (C[1]*dNdy[1]*dNdx[2] + C[4]*dNdy[1]*dNdy[2] + C[2]*dNdx[1]*dNdx[2] + C[5]*dNdx[1]*dNdy[2]);
+	   //Ke[23] += weight * (C[3]*dNdy[1]*dNdy[2] + C[4]*dNdy[1]*dNdx[2] + C[4]*dNdx[1]*dNdy[2] + C[5]*dNdx[1]*dNdx[2]);
+	   //Ke[24] += weight * (C[1]*dNdy[1]*dNdx[3] + C[4]*dNdy[1]*dNdy[3] + C[2]*dNdx[1]*dNdx[3] + C[5]*dNdx[1]*dNdy[3]);
+	   //Ke[25] += weight * (C[3]*dNdy[1]*dNdy[3] + C[4]*dNdy[1]*dNdx[3] + C[4]*dNdx[1]*dNdy[3] + C[5]*dNdx[1]*dNdx[3]);
+	   //
+	   //
+	   //Ke[26] += weight * (C[0]*dNdx[2]*dNdx[2] + C[2]*dNdx[2]*dNdy[2] + C[2]*dNdy[2]*dNdx[2] + C[5]*dNdy[2]*dNdy[2]);
+	   //Ke[27] += weight * (C[1]*dNdx[2]*dNdy[2] + C[2]*dNdx[2]*dNdx[2] + C[4]*dNdy[2]*dNdy[2] + C[5]*dNdy[2]*dNdx[2]);
+	   //Ke[28] += weight * (C[0]*dNdx[2]*dNdx[3] + C[2]*dNdx[2]*dNdy[3] + C[2]*dNdy[2]*dNdx[3] + C[5]*dNdy[2]*dNdy[3]);
+	   //Ke[29] += weight * (C[1]*dNdx[2]*dNdy[3] + C[2]*dNdx[2]*dNdx[3] + C[4]*dNdy[2]*dNdy[3] + C[5]*dNdy[2]*dNdx[3]);
+	   //
+	   //Ke[30] += weight * (C[3]*dNdy[2]*dNdy[2] + C[4]*dNdy[2]*dNdx[2] + C[4]*dNdx[2]*dNdy[2] + C[5]*dNdx[2]*dNdx[2]);
+	   //Ke[31] += weight * (C[1]*dNdy[2]*dNdx[3] + C[4]*dNdy[2]*dNdy[3] + C[2]*dNdx[2]*dNdx[3] + C[5]*dNdx[2]*dNdy[3]);
+	   //Ke[32] += weight * (C[3]*dNdy[2]*dNdy[3] + C[4]*dNdy[2]*dNdx[3] + C[4]*dNdx[2]*dNdy[3] + C[5]*dNdx[2]*dNdx[3]);
+	   //
+	   //Ke[33] += weight * (C[0]*dNdx[3]*dNdx[3] + C[2]*dNdx[3]*dNdy[3] + C[2]*dNdy[3]*dNdx[3] + C[5]*dNdy[3]*dNdy[3]);
+	   //Ke[34] += weight * (C[1]*dNdx[3]*dNdy[3] + C[2]*dNdx[3]*dNdx[3] + C[4]*dNdy[3]*dNdy[3] + C[5]*dNdy[3]*dNdx[3]);
+	   //
+	   //Ke[35] += weight * (C[3]*dNdy[3]*dNdy[3] + C[4]*dNdy[3]*dNdx[3] + C[4]*dNdx[3]*dNdy[3] + C[5]*dNdx[3]*dNdx[3]);
+   
+    const scalar wC0 = weight * C[0];
+    const scalar wC1 = weight * C[1];
+    const scalar wC2 = weight * C[2];
+    const scalar wC3 = weight * C[3];
+    const scalar wC4 = weight * C[4];
+    const scalar wC5 = weight * C[5];
+   
+   	index_t idx = 0;
+
+    for (index_t a = 0; a < 4; ++a)
+       {
+           const scalar ax = dNdx[a];
+           const scalar ay = dNdy[a];
+   
+           for (index_t b = a; b < 4; ++b)
+           {
+               const scalar bx = dNdx[b];
+               const scalar by = dNdy[b];
+   
+               Ke[idx++] += wC0*ax*bx + wC2*(ax*by + ay*bx) + wC5*ay*by;
+   
+               Ke[idx++] += wC1*ax*by + wC2*ax*bx + wC4*ay*by + wC5*ay*bx;
+           }
+   
+           Ke[idx++] += wC3*ay*ay + SCALAR_C(2.0)*wC4*ax*ay + wC5*ax*ax;
+   
+           for (index_t b = a + 1; b < 4; ++b)
+           {
+               const scalar bx = dNdx[b];
+               const scalar by = dNdy[b];
+   
+               Ke[idx++] += wC1*ay*bx + wC2*ax*bx + wC4*ay*by + wC5*ax*by;
+   
+               Ke[idx++] += wC3*ay*by + wC4*(ay*bx + ax*by) + wC5*ax*bx;
+           }
+      }
+
+};
+
 
 
 
@@ -802,12 +1136,12 @@ inline void computeKe(
 	    }
 	
 	    return -1;
-	}
+}
 
 inline void Assemble(
     const index_t elementDofs[8],
 
-    const scalar Ke[64],
+    const scalar Ke[36],
     const scalar fint[8],
 
     __global const index_t* row_ptr,
@@ -835,43 +1169,41 @@ inline void Assemble(
     // Tangent stiffness
     // ========================================================
 
-    for (index_t i = 0;
-         i < 8;
-         ++i)
-    {
-        const index_t I =
-            elementDofs[i];
+	 index_t idx = 0;
+	
+	for (index_t i = 0; i < 8; ++i)
+	{
+	    const index_t I = elementDofs[i];
+	
+	    const scalar diag_val = Ke[idx++];
+	    const index_t pos_diag = FindCSRPosition(I, I, row_ptr, col_idx);
+	
+	    if (pos_diag >= 0)
+	    {
+	        Kvalues[pos_diag] += diag_val;
+	    }
+	
+	    // 2. Strictly upper-triangular entries (j > i) -> scatter to (I, J) and (J, I)
+	    for (index_t j = i + 1; j < 8; ++j)
+	    {
+	        const scalar val = Ke[idx++];
+	        const index_t J = elementDofs[j];
+	
+	        const index_t pos_ij = FindCSRPosition(I, J, row_ptr, col_idx);
+	        if (pos_diag >= 0 && pos_ij >= 0) // or simply: if (pos_ij >= 0)
+	        {
+	            Kvalues[pos_ij] += val;
+	        }
+	
+	        const index_t pos_ji = FindCSRPosition(J, I, row_ptr, col_idx);
+	        if (pos_ji >= 0)
+	        {
+	            Kvalues[pos_ji] += val;
+	        }
+	    }
+	}
 
-        for (index_t j = 0;
-             j < 8;
-             ++j)
-        {
-            const index_t J =
-                elementDofs[j];
 
-            const index_t pos =
-				FindCSRPosition(
-                    I,
-                    J,
-                    row_ptr,
-                    col_idx
-                );
-
-            /*
-                pos should ALWAYS exist if the CSR topology
-                is correct.
-
-                OpenCL kernels can't conveniently throw an
-                exception, so simply protect the write.
-            */
-
-            if (pos >= 0)
-            {
-                Kvalues[pos] +=
-                    Ke[i*8 + j];
-            }
-        }
-    }
 }
 
 //=======================
@@ -1075,24 +1407,10 @@ __kernel void integrate_assemble_color(
     // PRIVATE MEMORY
     // ========================================================
 
-    scalar Ke[64];
-    scalar fint[8];
+	//was 64
+    scalar Ke[36] = {0};
+    scalar fint[8] = {0};
 
-    for (index_t i = 0;
-         i < 64;
-         ++i)
-    {
-        Ke[i] =
-            (scalar)0;
-    }
-
-    for (index_t i = 0;
-         i < 8;
-         ++i)
-    {
-        fint[i] =
-            (scalar)0;
-    }
 
     // ========================================================
     // 2x2 Gauss quadrature
@@ -1145,16 +1463,29 @@ __kernel void integrate_assemble_color(
         // ----------------------------------------------------
         // B matrix
         // ----------------------------------------------------
+		// We'll eventually need to get rid of it
 
-        scalar B[24];
+        //scalar B[24];
+		ShapeGrads Grads[1];
 
-        make_B(
-            gpXi[gp],
-            gpEta[gp],
-            hx,
-            hy,
-            B
-        );
+        //make_B(
+        //    gpXi[gp],
+        //    gpEta[gp],
+        //    hx,
+        //    hy,
+        //    B
+        //);
+
+		
+		make_dN(
+			  gpXi[gp],
+			  gpEta[gp],
+			  hx,
+			  hy,
+			  Grads
+			  );
+
+
 
         // ----------------------------------------------------
         // epsilon = B * ue
@@ -1169,20 +1500,18 @@ __kernel void integrate_assemble_color(
             (scalar)0
         };
 
-        for (index_t a = 0;
-             a < 3;
-             ++a)
-        {
-            for (index_t j = 0;
-                 j < 8;
-                 ++j)
-            {
-                eps[a] +=
-                    B[a*8 + j]
-                    *
-                    ue[j];
-            }
-        }
+		for (index_t a = 0; a < 4; ++a)
+		{
+		    const scalar dNdx = Grads[0].dNdx[a];
+		    const scalar dNdy = Grads[0].dNdy[a];
+		
+		    const scalar ux = ue[2*a];
+		    const scalar uy = ue[2*a + 1];
+		
+		    eps[0] += dNdx * ux;                 // exx
+		    eps[1] += dNdy * uy;                 // eyy
+		    eps[2] += dNdy * ux + dNdx * uy;     // gxy
+		}
 
         // ----------------------------------------------------
         // Retrieve committed material state
@@ -1258,7 +1587,8 @@ __kernel void integrate_assemble_color(
         // Consistent tangent
         // ----------------------------------------------------
 
-        scalar C[9];
+        //scalar C[9];
+		scalar C[6];
 
         plane_stress_tangent(
             E,
@@ -1283,7 +1613,7 @@ __kernel void integrate_assemble_color(
         // ----------------------------------------------------
 
         computeFint(
-            B,
+            Grads,
             sigma,
             integrationWeight,
             fint
@@ -1293,8 +1623,8 @@ __kernel void integrate_assemble_color(
         // Element tangent stiffness contribution
         // ----------------------------------------------------
 
-        computeKe(
-            B,
+        computeKe_sym(
+            Grads,
             C,
             integrationWeight,
             Ke
@@ -2004,7 +2334,7 @@ checkOpenCLError(
 
     const scalar thickness =
         material.thickness;
-
+	
 
     checkOpenCLError(
         clSetKernelArg(
@@ -3412,3 +3742,4 @@ void DestroySparseMatrix(SparseMatrixOpenCL& mat){
     mat = SparseMatrixOpenCL{};
 
 };
+

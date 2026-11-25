@@ -1,7 +1,10 @@
 #pragma once
 
+#include "matrixfunctions.hpp"
 #include "mesh.hpp"
 #include "sparse_solver.hpp"
+#include "types.hpp"
+#include <initializer_list>
 
 
 
@@ -56,6 +59,72 @@ struct FEMOpenCL {
 };
 
 
+struct NonlinearProblem_t {
+    const OpenCLRuntime& runtime;
+	SparseMatrixOpenCL& mat;
+    FEMOpenCL& fem;
+    PCGOpenCL& pcg;
+
+    const Mesh& mesh;
+    const Material& material;
+
+	std::vector<scalar>& solution;
+	ResidualIncrementOpenCL& incr;
+
+    index_t numLoadSteps;
+    index_t maxNewtonIterations;
+
+    scalar newtonTolerance;
+    scalar pcgTolerance;
+
+    index_t maxPCGIterations;
+	index_t checkEveryPCGIteration;
+    LinearSolverBackend linearSolver = LinearSolverBackend::CustomPCG;
+
+	NonlinearProblem_t( 
+	    const OpenCLRuntime& runtime,
+		SparseMatrixOpenCL& mat,
+	    FEMOpenCL& fem,
+	    PCGOpenCL& pcg,
+	
+	    const Mesh& mesh,
+	    const Material& material,
+	
+		std::vector<scalar>& solution,
+		ResidualIncrementOpenCL& incr,
+	
+	    index_t numLoadSteps,
+	    index_t maxNewtonIterations,
+	
+	    scalar newtonTolerance,
+	    scalar pcgTolerance,
+	
+	    index_t maxPCGIterations,
+		index_t checkEveryPCGIteration,
+	    LinearSolverBackend linearSolver = LinearSolverBackend::CustomPCG
+			) : 
+	    		runtime(runtime),
+				mat(mat),
+	    		fem(fem),
+	    		pcg(pcg),
+	
+	    		mesh(mesh),
+	    		material(material),
+	
+				solution(solution),
+				incr(incr),
+	
+	    		numLoadSteps(numLoadSteps),
+	    		maxNewtonIterations(maxNewtonIterations),
+	
+	    		newtonTolerance(newtonTolerance),
+	    		pcgTolerance(pcgTolerance),
+	
+	    		maxPCGIterations(maxPCGIterations),
+				checkEveryPCGIteration(checkEveryPCGIteration),
+	    		linearSolver(linearSolver)
+			{};
+};
 
 
 std::vector<index_t> FlattenElementDofs(const Mesh& mesh);
@@ -178,3 +247,16 @@ void DestroyPCGOpenCL(
 void DestroySparseMatrix(SparseMatrixOpenCL& mat);
 
 void DestroyOpenCL(OpenCLRuntime& runtime);
+
+class BenchMarkSingleton_t{
+	public:
+	NonlinearProblem_t nonlinearproblem;
+
+	decltype(&SolveNonlinearProblem) SolveFunc = SolveNonlinearProblem;
+	BenchMarkSingleton_t(NonlinearProblem_t& nonlinearproblem) : nonlinearproblem(nonlinearproblem) {
+		
+	};
+
+
+
+};

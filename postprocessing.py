@@ -1,6 +1,8 @@
 import numpy as np
 import matplotlib.pyplot as plt
 
+plt.rcParams["savefig.directory"] = "/home/edgar/Pictures/ECI212Bproj"
+
 
 def read_solution(filename):
     """
@@ -150,9 +152,10 @@ def plot_deformation(filename, scale=1.0):
         ax.set_xlim(*fixed_xlim)
         ax.set_ylim(*fixed_ylim)
         ax.set_aspect("equal", adjustable="box")
-        ax.set_xlabel("x")
-        ax.set_ylabel("y")
-        ax.set_title(title)
+        ax.set_xlabel("x", fontsize=17)
+        ax.set_ylabel("y", fontsize=17)
+        ax.set_title(title, fontsize=19)
+        ax.tick_params(axis="both", labelsize=13)
         ax.grid(True)
         fig.tight_layout()
 
@@ -278,12 +281,17 @@ def plot_relative_error(
         markersize=3,
     )
 
-    plt.xlabel("x")
-    plt.ylabel("Relative displacement error")
+    plt.xlabel("x", fontsize=17)
+    plt.ylabel("Relative displacement error", fontsize=17)
 
     plt.title(
-        "Numerical vs Analytical Solution"
+        "Numerical vs Analytical Solution",
+        fontsize=18,
     )
+
+    plt.xticks(fontsize=15)
+    plt.yticks(fontsize=14)
+    plt.gca().yaxis.get_offset_text().set_fontsize(14)
 
     plt.grid(True)
 

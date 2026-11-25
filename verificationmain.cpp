@@ -50,13 +50,13 @@ int main(int argc, char** argv)
 
         //.E = 210.0e3,
         //.nu = 0.30,
-        //.yieldStress = 250.0,
+        //.yieldStress = 200.0,
         //.hardening = 1.0e3,
         //.thickness = 1.0
 		
-		SelectedMaterial.E = 210e1;
+		SelectedMaterial.E = 210e3;
 	
-        SelectedMaterial.hardening = 1.0e1;
+        //SelectedMaterial.hardening = 1.0e1;
 
         std::vector<index_t>
             fixedDofs = CreateDirichletDofsVerification(mesh);
@@ -69,7 +69,7 @@ int main(int argc, char** argv)
 
         const scalar traction =
             static_cast<scalar>(
-                240.0
+                200.0
             );
 
   		std::vector<scalar> externalForce =
@@ -158,7 +158,7 @@ int main(int argc, char** argv)
                 1e-7
             ),
 
-            5000,        // max PCG iterations
+            15000,        // max PCG iterations
             72,          // custom PCG host convergence check interval
             linearSolver	
         );

@@ -90,6 +90,10 @@ __kernel void L2NormParallel(
 
 }
 
+inline scalar von_mises(const scalar s[6]);
+
+
+inline void elastic_stress(scalar E,scalar nu,const scalar eps[6],const scalar ep[6],scalar sigma[6])
 
 
 
@@ -119,3 +123,4 @@ __kernel void L2NormParallel(
 
 
 
+opencode -s ses_e128c1239ffegv64KrsyZRl6tz

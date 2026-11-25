@@ -108,7 +108,7 @@ const Material steel_mpaunits2 =  {
 const Material steel_mpaunits =  {
         .E = 210.0e3,
         .nu = 0.30,
-        .yieldStress = 250.0,
+        .yieldStress = 240.0,
         .hardening = 1.0e3,
         .thickness = 1.0
 }; 
