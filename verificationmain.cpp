@@ -18,7 +18,12 @@ int main(int argc, char** argv)
         DestroyOpenCL(runtime);
     };
     try {
-        const auto linearSolver = ParseLinearSolverBackend(argc, argv);
+        const MainArguments_t args = ParseMainArguments(argc, argv);
+        min_work_group_size = args.minWorkGroupSize;
+        const auto [SVMDesired, preferredSVM] = args.svmProtocol;
+        std::array<SVMType, 5> DesiredSVMOrder = DefaultSVMOrder;
+        if (SVMDesired)
+            DesiredSVMOrder[0] = preferredSVM;
 
         // ====================================================
         // Mesh
@@ -27,14 +32,25 @@ int main(int argc, char** argv)
 		//Multiply by 1e3:
 
 		std::cout << "Running verification main \n";
+        std::cout << "Options: solver=" << LinearSolverName(args.linearSolver)
+                  << ", nel=" << args.nel
+                  << ", traction/yield=" << args.tractionOverYieldStress
+                  << ", load increments=" << args.loadIncrements
+                  << ", max Newton iterations=" << args.maxNewtonIter
+                  << ", max PCG iterations=" << args.maxPCGIter
+                  << ", checkEvery=" << args.checkEvery
+                  << ", min_work_group_size=" << args.minWorkGroupSize
+                  << ", SVM=" << (SVMDesired ? "enabled" : "disabled") << '\n';
         const scalar L =
             static_cast<scalar>(.50);
 
         const scalar H =
             static_cast<scalar>(1.00);
 
-        const scalar h =
-            static_cast<scalar>(0.005);
+        //const scalar h =  static_cast<scalar>(0.005);
+
+		//(1.00 / h) * ( .5 / h) = nel;
+		const scalar h = std::sqrt(L * H / args.nel);
 
 		
         Mesh mesh =
@@ -54,7 +70,7 @@ int main(int argc, char** argv)
         //.hardening = 1.0e3,
         //.thickness = 1.0
 		
-		SelectedMaterial.E = 210e3;
+	//	SelectedMaterial.E = 210e1;
 	
         //SelectedMaterial.hardening = 1.0e1;
 
@@ -68,9 +84,7 @@ int main(int argc, char** argv)
         // ====================================================
 
         const scalar traction =
-            static_cast<scalar>(
-                200.0
-            );
+            SelectedMaterial.yieldStress * args.tractionOverYieldStress;
 
   		std::vector<scalar> externalForce =
             CreateExternalForce(
@@ -117,7 +131,9 @@ int main(int argc, char** argv)
                 mesh,
                 SelectedMaterial
             );
-		std::cout << "Succesfully Initialized FEMOpenCL with " << fem.numDofs << " dofs  and " << std::endl;
+        std::cout << "Successfully initialized FEMOpenCL with " << fem.numDofs
+                  << " dofs; element local size=" << fem.elementLocalSize
+                  << ", system local size=" << fem.systemLocalSize << '\n';
 
    		// index_t numDofs        = 0;
    		// index_t nnz            = 0;
@@ -147,8 +163,8 @@ int main(int argc, char** argv)
             U,
             incr,
 
-            40,          // load increments
-            55,          // max Newton iterations
+            args.loadIncrements,
+            args.maxNewtonIter,
 
             static_cast<scalar>(
                 1e-5
@@ -158,9 +174,11 @@ int main(int argc, char** argv)
                 1e-7
             ),
 
-            15000,        // max PCG iterations
-            72,          // custom PCG host convergence check interval
-            linearSolver	
+            args.maxPCGIter,
+            args.checkEvery,
+            args.linearSolver,
+            SVMDesired,
+            DesiredSVMOrder
         );
 		auto t2 = std::chrono::steady_clock::now();
 

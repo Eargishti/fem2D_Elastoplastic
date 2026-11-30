@@ -31,6 +31,75 @@ T Read(const OpenCLRuntime& runtime, cl_mem buffer)
     return value;
 }
 
+void TestMainArguments()
+{
+    const auto parse = [](std::initializer_list<const char*> options) {
+        std::vector<std::string> storage{"verification2Dquad"};
+        for (const char* option : options) storage.emplace_back(option);
+        std::vector<char*> argv;
+        for (auto& argument : storage) argv.push_back(argument.data());
+        return ParseMainArguments(static_cast<int>(argv.size()), argv.data());
+    };
+
+    const auto defaults = parse({});
+    Require(defaults.linearSolver == LinearSolverBackend::CustomPCG && defaults.nel == 20000 &&
+            defaults.loadIncrements == 50 && defaults.maxNewtonIter == 55 &&
+            defaults.maxPCGIter == 15000 && defaults.checkEvery == 72 &&
+            defaults.minWorkGroupSize == 256, "Verification argument defaults changed");
+    Near(defaults.tractionOverYieldStress, 1.2, "Wrong default traction ratio");
+
+    // The requested invocation, including its original spelling of traction.
+    const auto example = parse({"--solver=custom", "--nel=20000", "--TractioinOverYieldStress=1.2",
+                                "--LoadIncrements=50", "--maxNewtonIter=55", "--maxPCGIter=15000",
+                                "--checkEvery=90", "--min_work_group_size=256"});
+    Require(example.linearSolver == LinearSolverBackend::CustomPCG && example.nel == 20000 &&
+            example.loadIncrements == 50 && example.maxNewtonIter == 55 &&
+            example.maxPCGIter == 15000 && example.checkEvery == 90 &&
+            example.minWorkGroupSize == 256, "Requested verification invocation was parsed incorrectly");
+    Near(example.tractionOverYieldStress, 1.2, "Traction spelling alias was not accepted");
+
+    const int previousWorkGroupSize = min_work_group_size;
+    const auto changed = parse({"--min_work_group_size=64", "--checkEvery=7", "--maxPCGIter=321",
+                                "--maxNewtonIter=9", "--LoadIncrements=3",
+                                "--TractionOverYieldStress=8.5e-1", "--nel=18", "--solver=custom"});
+    Require(changed.linearSolver == LinearSolverBackend::CustomPCG && changed.nel == 18 &&
+            changed.loadIncrements == 3 && changed.maxNewtonIter == 9 && changed.maxPCGIter == 321 &&
+            changed.checkEvery == 7 && changed.minWorkGroupSize == 64,
+            "Verification options depend on order or failed to override defaults");
+    Near(changed.tractionOverYieldStress, 0.85, "Scientific-notation traction ratio was parsed incorrectly");
+    Require(min_work_group_size == previousWorkGroupSize, "Parsing unexpectedly changed the runtime");
+
+    const auto partial = parse({"--nel=8"});
+    Require(partial.nel == 8 && partial.checkEvery == defaults.checkEvery &&
+            partial.minWorkGroupSize == defaults.minWorkGroupSize, "Omitted options lost their defaults");
+    Require(parse({"--maxPCGIter=0"}).maxPCGIter == 0, "Zero PCG iteration limit was rejected");
+    Require(parse({"--min_work_group_size=300"}).minWorkGroupSize == 300,
+            "The requested work-group cap was modified during parsing");
+    Near(parse({"--TractionOverYieldStress=0"}).tractionOverYieldStress, 0, "Zero traction was rejected");
+    Near(parse({"--TractionOverYieldStress=-0.5"}).tractionOverYieldStress, -0.5,
+         "Signed traction was rejected");
+
+    for (const char* option : {"--solver=unknown", "--nel=0", "--nel=-8", "--nel=8.5", "--nel=8x",
+                              "--nel=99999999999999999999999", "--LoadIncrements=0", "--LoadIncrements=-1",
+                              "--maxNewtonIter=0", "--maxPCGIter=-1", "--checkEvery=0",
+                              "--min_work_group_size=0", "--min_work_group_size=1", "--min_work_group_size=-1",
+                              "--min_work_group_size=64x", "--TractionOverYieldStress=nan",
+                              "--TractionOverYieldStress=inf", "--TractionOverYieldStress=1e999",
+                              "--TractioinOverYieldStress=1.2x", "--unknown=1", "--nel", "--nel=", "nel=8"}) {
+        bool rejected = false;
+        try { parse({option}); } catch (const std::invalid_argument&) { rejected = true; }
+        Require(rejected, "Malformed or out-of-range verification option was accepted");
+    }
+    if (ViennaCLAvailable()) {
+        Require(parse({"--nel=8", "--solver=viennacl"}).linearSolver == LinearSolverBackend::ViennaCLCG,
+                "ViennaCL could not be selected alongside verification options");
+    } else {
+        bool rejected = false;
+        try { parse({"--solver=viennacl"}); } catch (const std::runtime_error&) { rejected = true; }
+        Require(rejected, "Unavailable ViennaCL backend was accepted by the main argument parser");
+    }
+}
+
 struct Solver {
     const OpenCLRuntime& runtime;
     SparseMatrixOpenCL mat{};
@@ -203,6 +272,102 @@ struct SharedSystem {
     }
 };
 
+void TestFEMColorAssembly(const OpenCLRuntime& runtime, index_t nx, index_t ny)
+{
+    SharedSystem system;
+    FEMOpenCL fem{};
+    try {
+        Mesh mesh = CreateRectangularMesh(nx, ny, 1);
+        const auto csr = CreateStructuredCSRTopologyRectangle(mesh);
+        Material material = steel_mpaunits;
+        material.E = 2100;
+        material.thickness = 0.7;
+
+        std::vector<scalar> displacement(mesh.numDofs);
+        for (index_t node = 0; node < mesh.numNodes; ++node) {
+            const scalar x = mesh.nodes[node].x;
+            const scalar y = mesh.nodes[node].y;
+            displacement[2 * node] = 1e-5 * (x + 0.1 * y + 0.02 * x * y / (ny + 1));
+            displacement[2 * node + 1] = 1e-5 * (-0.2 * y + 0.03 * x * x / (nx + 1));
+        }
+
+        // Independent elastic reference: full B^T C B quadrature on the CPU,
+        // followed by serial assembly in mesh order, with no color indexing.
+        const scalar modulus = material.E / (1 - material.nu * material.nu);
+        const scalar C[3][3] = {
+            {modulus, modulus * material.nu, 0},
+            {modulus * material.nu, modulus, 0},
+            {0, 0, material.E / (2 * (1 + material.nu))}
+        };
+        const scalar sx[4] = {-1, 1, 1, -1};
+        const scalar sy[4] = {-1, -1, 1, 1};
+        const scalar g = 1 / std::sqrt(static_cast<scalar>(3));
+        scalar elementK[8][8]{};
+        for (scalar xi : {-g, g}) {
+            for (scalar eta : {-g, g}) {
+                scalar B[3][8]{};
+                for (index_t a = 0; a < 4; ++a) {
+                    const scalar dx = sx[a] * (1 + sy[a] * eta) / (2 * mesh.h);
+                    const scalar dy = sy[a] * (1 + sx[a] * xi) / (2 * mesh.h);
+                    B[0][2*a] = B[2][2*a+1] = dx;
+                    B[1][2*a+1] = B[2][2*a] = dy;
+                }
+                const scalar weight = mesh.h * mesh.h * material.thickness / 4;
+                for (index_t i = 0; i < 8; ++i)
+                    for (index_t j = 0; j < 8; ++j)
+                        for (index_t a = 0; a < 3; ++a)
+                            for (index_t b = 0; b < 3; ++b)
+                                elementK[i][j] += weight * B[a][i] * C[a][b] * B[b][j];
+            }
+        }
+        std::vector<scalar> expectedK(csr.colIdx.size(), 0), expectedF(mesh.numDofs, 0);
+        for (const auto& element : mesh.elements) {
+            for (index_t i = 0; i < 8; ++i) {
+                const index_t row = element.dof[i];
+                const auto begin = csr.colIdx.begin() + csr.rowPtr[row];
+                const auto end = csr.colIdx.begin() + csr.rowPtr[row + 1];
+                for (index_t j = 0; j < 8; ++j) {
+                    const index_t col = element.dof[j];
+                    const auto entry = std::lower_bound(begin, end, col);
+                    Require(entry != end && *entry == col, "Reference assembly entry is missing");
+                    expectedK[entry - csr.colIdx.begin()] += elementK[i][j];
+                    expectedF[row] += elementK[i][j] * displacement[col];
+                }
+            }
+        }
+
+        InitializeSparseSystemOpenCL(runtime, system.mat, system.incr, csr);
+        fem = InitializeFEMOpenCL(runtime, system.mat, system.incr,
+                                 std::vector<scalar>(mesh.numDofs, 0), {}, mesh, material);
+        Write(runtime, fem.dU, displacement);
+        const scalar poison = std::numeric_limits<scalar>::quiet_NaN();
+        const size_t gaussPoints = static_cast<size_t>(fem.numGaussPoints);
+        Write(runtime, system.mat.dKvalues, std::vector<scalar>(expectedK.size(), poison));
+        Write(runtime, fem.dFint, std::vector<scalar>(expectedF.size(), poison));
+        Write(runtime, fem.dEpTrial, std::vector<scalar>(6 * gaussPoints, poison));
+        Write(runtime, fem.dAlphaTrial, std::vector<scalar>(gaussPoints, poison));
+
+        EvaluateFEMSystem(runtime, system.mat, fem, mesh, material, system.incr);
+        const auto compare = [&](cl_mem buffer, const std::vector<scalar>& expected, const char* message) {
+            std::vector<scalar> actual(expected.size());
+            checkOpenCLError(clEnqueueReadBuffer(runtime.queue, buffer, CL_TRUE, 0,
+                                actual.size() * sizeof(scalar), actual.data(), 0, nullptr, nullptr),
+                             "Read color assembly test output");
+            for (size_t i = 0; i < actual.size(); ++i) Near(actual[i], expected[i], message);
+        };
+        compare(system.mat.dKvalues, expectedK, "Colored stiffness differs from serial CPU assembly");
+        compare(fem.dFint, expectedF, "Colored internal force differs from serial CPU assembly");
+        // Poisoning detects any skipped element/Gauss point, including empty
+        // colors, odd grid dimensions, and padded multi-workgroup launches.
+        compare(fem.dEpTrial, std::vector<scalar>(6 * gaussPoints, 0), "Elastic trial strain is wrong");
+        compare(fem.dAlphaTrial, std::vector<scalar>(gaussPoints, 0), "Elastic trial hardening is wrong");
+        DestroyFEMOpenCL(fem);
+    } catch (...) {
+        DestroyFEMOpenCL(fem);
+        throw;
+    }
+}
+
 void TestViennaCL(const OpenCLRuntime& runtime)
 {
     SharedSystem system;
@@ -352,6 +517,8 @@ int main()
 {
     OpenCLRuntime runtime{};
     try {
+        TestMainArguments();
+        std::cout << "PASS: verification options, defaults, aliases, and invalid inputs\n";
         runtime = InitializeOpenCL();
         cl_device_svm_capabilities capabilities = 0;
         cl_int status = clGetDeviceInfo(runtime.device, CL_DEVICE_SVM_CAPABILITIES,
@@ -374,6 +541,12 @@ int main()
         const index_t local = static_cast<index_t>(chooseLocalSize(runtime.device));
         for (index_t count : {1, local + 1, local * local + 3}) TestReductions(runtime, count);
         std::cout << "PASS: single-element, padded, and multilevel device reductions\n";
+        for (const auto& shape : {std::pair<index_t, index_t>{1, 1}, {1, 5}, {5, 1},
+                                  {3, 5}, {4, 5}, {5, 4}, {33, 17}}) {
+            TestFEMColorAssembly(runtime, shape.first, shape.second);
+            std::cout << "PASS: " << shape.first << 'x' << shape.second
+                      << " colored assembly against serial CPU reference\n";
+        }
         const auto customSolution = TestFEMHostLifetimes(runtime, LinearSolverBackend::CustomPCG);
         std::cout << "PASS: default PCG FEM solve after host topology/element deallocation\n";
         if (ViennaCLAvailable()) {

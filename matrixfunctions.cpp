@@ -6,8 +6,11 @@
 #include <new>
 #include <limits>
 
+int min_work_group_size = 256;
+
 
 //clBuildProgram(program, 1, &device, "-DUSE_DOUBLE", NULL, NULL);
+
 
 
 static const char* PCG_KernelSource = R"CLC(
@@ -584,19 +587,58 @@ ContextDevice CreateContextDevice(){
     return {context, device};
 };
 
+void KernelInfoLogger(const cl_kernel kernel, const cl_device_id device, const char* kernelname){
+	std::ofstream workGroupSizeInfo;
+	size_t preferred_work_group_multiple;
+
+	workGroupSizeInfo.open(_work_group_size_info_str, std::ios_base::app);
+	clGetKernelWorkGroupInfo(kernel, device, CL_KERNEL_PREFERRED_WORK_GROUP_SIZE_MULTIPLE, sizeof(size_t), &preferred_work_group_multiple, nullptr);
+	workGroupSizeInfo << kernelname << "CL_KERNEL_PREFFERED_WORK_GROUP_SIZE_MULTIPLE: " << preferred_work_group_multiple << "\n";
+};
+
 
 OpenCLRuntime InitializeOpenCL(){
     cl_int err;
 	ContextDevice cd = CreateContextDevice();
 	cl_context context = cd.Context;
 	cl_device_id device = cd.Device;
+    size_t maxWorkGroupSize = 0;
+    err = clGetDeviceInfo(
+        device,
+        CL_DEVICE_MAX_WORK_GROUP_SIZE,
+        sizeof(size_t),
+        &maxWorkGroupSize,
+        nullptr);
+    checkOpenCLError(
+        err,
+        "clGetDeviceInfo(CL_DEVICE_MAX_WORK_GROUP_SIZE)");
+	
+	size_t maxWorkItemSizes[3];
+
+	std::ofstream workGroupSizeInfo;
+
+	workGroupSizeInfo.open(_work_group_size_info_str, std::ios_base::out);
+	workGroupSizeInfo << "selected device CL_DEVICE_MAX_GROUP_SIZE: " << maxWorkGroupSize << "\n";
+
+	for (int i : {0,1,2})
+	workGroupSizeInfo << "selected device CL_DEVICE_MAX_WORK_ITEM_SIZE[" << i << "]: "<< maxWorkItemSizes[i]<< "\n";
+
+    err = clGetDeviceInfo(
+        device,
+        CL_DEVICE_MAX_WORK_ITEM_SIZES,
+        sizeof(size_t),
+        &maxWorkGroupSize,
+        nullptr);
+
 	
 
 	#if CL_TARGET_OPENCL_VERSION >= 200
-	cl_command_queue queue = clCreateCommandQueueWithProperties(context, device, nullptr, &err);
+	cl_queue_properties props[] = { CL_QUEUE_PROPERTIES, CL_QUEUE_PROFILING_ENABLE, 0 };
+	cl_command_queue queue = clCreateCommandQueueWithProperties(context, device, props, &err);
 	CHECK(err, "cl_command_queue in InitializeOpenCL");
 	#else
-	cl_command_queue queue = clCreateCommandQueue(context, device, 0, &err);
+	cl_command_queue queue = clCreateCommandQueue(context, device, CL_QUEUE_PROFILING_ENABLE, &err);
+	CHECK(err, "cl_command_queue in InitializeOpenCL");
 	#endif
 	return {context, device, queue, {}};
 
@@ -636,6 +678,7 @@ void ReductionOpenCL::CreateKernels(){
 		"dot_product_partial",
         &err
     );
+	
 
 checkOpenCLError(
     err,
@@ -1568,10 +1611,13 @@ PCGOpenCL InitializePCGWorkspaceOpenCL(
             &err
         );
 
+
     checkOpenCLError(
         err,
         "clCreateKernel(csr_spmv)"
     );
+
+	KernelInfoLogger(pcg.kSpMV, runtime.device, "csr_spmv");
 
     pcg.kBuildInvDiag =
         clCreateKernel(
@@ -1584,6 +1630,8 @@ PCGOpenCL InitializePCGWorkspaceOpenCL(
         err,
         "clCreateKernel(build_inverse_diagonal)"
     );
+
+	KernelInfoLogger(pcg.kBuildInvDiag, runtime.device, "kBuildInvDiag");
 
     pcg.kResidual =
         clCreateKernel(
@@ -1609,6 +1657,7 @@ PCGOpenCL InitializePCGWorkspaceOpenCL(
         "clCreateKernel(apply_jacobi)"
     );
 
+	KernelInfoLogger(pcg.kJacobi, runtime.device, "kJacobi");
     pcg.kCopy =
         clCreateKernel(
             pcg.program,
@@ -2798,6 +2847,9 @@ size_t roundUp(size_t value, size_t multiple)
 
 size_t chooseLocalSize(cl_device_id device)
 {
+    if (min_work_group_size < 2)
+        throw std::invalid_argument("min_work_group_size must be at least 2 for reductions.");
+
     size_t maxWorkGroupSize = 0;
 
     cl_int err = clGetDeviceInfo(
@@ -2807,11 +2859,16 @@ size_t chooseLocalSize(cl_device_id device)
         &maxWorkGroupSize,
         nullptr);
 
+
+
+
     checkOpenCLError(
         err,
         "clGetDeviceInfo(CL_DEVICE_MAX_WORK_GROUP_SIZE)");
 
-    size_t target = std::min<size_t>(256, maxWorkGroupSize);
+    const size_t target = std::min<size_t>(min_work_group_size, maxWorkGroupSize);
+    if (target < 2)
+        throw std::runtime_error("The device must support work-groups of at least 2 for reductions.");
 
     /*
         Reduction kernel wants a power of 2.
@@ -2823,6 +2880,12 @@ size_t chooseLocalSize(cl_device_id device)
 
     return result;
 }
+
+//Global Work Items
+//Work Groups
+//Local Size (Work Group Size) (Work items per work group)
+//
+//
 
 // ------------------------------------------------------------
 // PCG solver

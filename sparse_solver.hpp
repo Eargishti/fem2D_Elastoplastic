@@ -1,15 +1,18 @@
 #pragma once
 
 #include "matrixfunctions.hpp"
+#include <string_view>
 
-enum class LinearSolverBackend {
-    CustomPCG,
-    ViennaCLCG
-};
 
 bool ViennaCLAvailable();
 const char* LinearSolverName(LinearSolverBackend backend);
 LinearSolverBackend ParseLinearSolverBackend(int argc, char** argv);
+std::tuple<bool, SVMType> ParseSVMOption(std::string_view option, std::string_view value);
+
+
+// Parses verification options; the caller applies minWorkGroupSize to the
+// shared min_work_group_size variable before initializing OpenCL workspaces.
+MainArguments_t ParseMainArguments(int argc, char** argv);
 
 struct SparseSolveResult {
     bool converged = false;

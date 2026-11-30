@@ -19,6 +19,7 @@
 #include <variant>
 #include <atomic>
 #include <memory>
+#include <tuple>
 
 
 #define IS_SET_MASK 0x01
@@ -27,7 +28,15 @@
 inline void donothing(void){};
 const char* getOpenCLErrorString(cl_int error);
 
+const char * const _work_group_size_info_str = "workGroupSizeInfo.txt";
 
+enum class LinearSolverBackend {
+    CustomPCG,
+    ViennaCLCG
+};
+
+// Requested cap for chooseLocalSize; the selected size is a power of two.
+extern int min_work_group_size;
 struct CSR_Matrix{
 	index_t n;
 	std::vector<index_t> row_ptr;
@@ -65,6 +74,26 @@ struct ResidualIncrementOpenCL {
 	cl_mem ResidualVector = nullptr;
 };
 
+enum class SVMType : cl_device_svm_capabilities{
+	COARSE_GRAIN_BUFFER = CL_DEVICE_SVM_COARSE_GRAIN_BUFFER,
+	FINE_GRAIN_BUFFER = CL_DEVICE_SVM_FINE_GRAIN_BUFFER,
+	FINE_GRAIN_BUFFER_ATOMICS = CL_DEVICE_SVM_FINE_GRAIN_BUFFER | CL_DEVICE_SVM_ATOMICS,
+	FINE_GRAIN_SYSTEM = CL_DEVICE_SVM_FINE_GRAIN_SYSTEM,
+	FINE_GRAIN_SYSTEM_ATOMICS = CL_DEVICE_SVM_FINE_GRAIN_SYSTEM | CL_DEVICE_SVM_ATOMICS,
+	UNINITIALIZED = 0x8A3B34918CCC9
+};
+struct MainArguments_t {
+    LinearSolverBackend linearSolver = LinearSolverBackend::CustomPCG;
+    index_t nel = 20000;
+    scalar tractionOverYieldStress = static_cast<scalar>(1.2);
+    index_t loadIncrements = 50;
+    index_t maxNewtonIter = 55;
+    index_t maxPCGIter = 15000;
+    index_t checkEvery = 72;
+    int minWorkGroupSize = 256;
+    // Whether to request SVM, and the preferred protocol when enabled.
+    std::tuple<bool, SVMType> svmProtocol{false, SVMType::UNINITIALIZED};
+};
 
 
 
@@ -237,16 +266,6 @@ constexpr PCGFlag PCG_RELATIVE_RESIDUAL_CONVERGED = 0x04u;
 constexpr PCGFlag PCG_RHO_FAILED = 0x08u;
 
 
-
-
-	enum class SVMType : cl_device_svm_capabilities{
-		COARSE_GRAIN_BUFFER = CL_DEVICE_SVM_COARSE_GRAIN_BUFFER,
-		FINE_GRAIN_BUFFER = CL_DEVICE_SVM_FINE_GRAIN_BUFFER,
-		FINE_GRAIN_BUFFER_ATOMICS = CL_DEVICE_SVM_FINE_GRAIN_BUFFER | CL_DEVICE_SVM_ATOMICS,
-		FINE_GRAIN_SYSTEM = CL_DEVICE_SVM_FINE_GRAIN_SYSTEM,
-		FINE_GRAIN_SYSTEM_ATOMICS = CL_DEVICE_SVM_FINE_GRAIN_SYSTEM | CL_DEVICE_SVM_ATOMICS,
-		UNINITIALIZED = 0x8A3B34918CCC9
-	};
 
 inline constexpr std::array<SVMType, 5> DefaultSVMOrder = {
     SVMType::FINE_GRAIN_SYSTEM_ATOMICS,
@@ -530,6 +549,11 @@ void SetPCGInitialGuess(PCGOpenCL& pcg, SparseMatrixOpenCL& mat, const OpenCLRun
 
 size_t roundUp(size_t value, size_t multiple);
 size_t chooseLocalSize(cl_device_id device);
+
+
+void KernelInfoLogger(const cl_kernel kernel, const cl_device_id device, const char* kernelname);
+
+
 
 PCGFlag CheckPCGConvergence(PCGOpenCL& pcg, const OpenCLRuntime& runtime);
 

@@ -36,3 +36,8 @@ sparse_solver.d
 Analytical.dat
 Numerical.dat
 algorithm.txt
+log.txt
+temp.txt
+workGroupSizeInfo.txt
+__pycache__/
+timing_results/

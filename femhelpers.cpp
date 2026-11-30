@@ -1344,7 +1344,7 @@ __kernel void integrate_assemble_color(
     const scalar Hiso,
     const scalar thickness,
 
-    __global const index_t* elementColors,
+    const index_t elementsPerRow,
     __global const index_t* elementDofs,
 
     __global const scalar* U,
@@ -1365,21 +1365,23 @@ __kernel void integrate_assemble_color(
     __global scalar* Kvalues,
     __global scalar* Fint)
 {
-    const index_t e =
-        get_global_id(0);
+    // Compact checkerboard indexing for the row-major rectangular mesh.
+    const index_t nx = elementsPerRow;
+    const index_t ny = numElements / nx;
+    const index_t parityX = targetColor & 1;
+    const index_t parityY = (targetColor >> 1) & 1;
+    const index_t colorNx = (nx + 1 - parityX) / 2;
+    const index_t colorNy = (ny + 1 - parityY) / 2;
+    const size_t colorCount = (size_t)colorNx * (size_t)colorNy;
+    const size_t i = get_global_id(0);
 
-    if (e >= numElements)
+    // Only work-group padding is inactive; the guard also handles empty colors.
+    if (i >= colorCount)
         return;
 
-    // ========================================================
-    // COLOR CHECK
-    // ========================================================
-
-    if (elementColors[e]
-        != targetColor)
-    {
-        return;
-    }
+    const index_t ex = 2 * (index_t)(i % (size_t)colorNx) + parityX;
+    const index_t ey = 2 * (index_t)(i / (size_t)colorNx) + parityY;
+    const index_t e = ey * nx + ex;
 
     // ========================================================
     // Gather element DOFs and displacement
@@ -1746,24 +1748,6 @@ FlattenElementDofs(const Mesh& mesh)
     return out;
 }
 
-std::vector<index_t>
-FlattenElementColors(const Mesh& mesh)
-{
-    std::vector<index_t> out(
-        mesh.numElements
-    );
-
-    for (index_t e = 0;
-         e < mesh.numElements;
-         ++e)
-    {
-        out[e] =
-            mesh.elements[e].color;
-    }
-
-    return out;
-}
-
 void ApplyDirichletBC(
     const OpenCLRuntime& runtime,
     FEMOpenCL& fem,
@@ -1846,6 +1830,10 @@ FEMOpenCL InitializeFEMOpenCL(
         throw std::invalid_argument("Initialize shared system buffers before FEM; dimensions must match.");
     if (mesh.elements.size() != static_cast<size_t>(mesh.numElements))
         throw std::invalid_argument("FEM initialization requires host element records (not already consumed).");
+    if (mesh.Nx < 2 || mesh.Ny < 2 ||
+        static_cast<size_t>(mesh.Nx - 1) * static_cast<size_t>(mesh.Ny - 1) !=
+            static_cast<size_t>(mesh.numElements))
+        throw std::invalid_argument("FEM assembly requires a nonempty rectangular element grid.");
 
     fem.numElements =
         mesh.numElements;
@@ -1935,6 +1923,8 @@ FEMOpenCL InitializeFEMOpenCL(
             &err
         );
 
+	KernelInfoLogger(fem.kIntegrateAssemble,runtime.device, "integrate_assemble_color");
+
     checkOpenCLError(
         err,
         "clCreateKernel(integrate_assemble_color)"
@@ -2022,8 +2012,8 @@ checkOpenCLError(
 );
 
     // ========================================================
-    // Upload one flattened array at a time. CL_MEM_COPY_HOST_PTR completes the
-    // copy before returning, so each temporary dies at the end of its statement.
+    // CL_MEM_COPY_HOST_PTR completes the connectivity upload before returning,
+    // so the temporary dies at the end of the statement. Colors are implicit.
     // ========================================================
 
     const auto uploadIndices = [&](const std::vector<index_t>& data, const char* name) {
@@ -2033,10 +2023,9 @@ checkOpenCLError(
         return buffer;
     };
     fem.dElementDofs = uploadIndices(FlattenElementDofs(mesh), "clCreateBuffer(elementDofs)");
-    fem.dElementColors = uploadIndices(FlattenElementColors(mesh), "clCreateBuffer(elementColors)");
 
     // No assembly, solver, analytical or output routine uses the element records
-    // after these uploads. swap releases capacity; clear() alone would retain it.
+    // after this upload. swap releases capacity; clear() alone would retain it.
     std::vector<Q4Element>().swap(mesh.elements);
 
 
@@ -2181,28 +2170,13 @@ checkOpenCLError(
     // ========================================================
 
     fem.elementLocalSize =
-        std::min<size_t>(
-            128,
             chooseLocalSize(
                 runtime.device
-            )
-        );
-
-    fem.elementGlobalSize =
-        roundUp(
-            static_cast<size_t>(
-                fem.numElements
-            ),
-            fem.elementLocalSize
-        );
+            );
+        
 
     fem.systemLocalSize =
-        std::min<size_t>(
-            256,
-            chooseLocalSize(
-                runtime.device
-            )
-        );
+    chooseLocalSize( runtime.device );
 
     size_t systemCount =
         std::max(
@@ -2416,14 +2390,15 @@ checkOpenCLError(
         "integrate-assemble thickness"
     );
 
+    const index_t elementsPerRow = mesh.Nx - 1;
     checkOpenCLError(
         clSetKernelArg(
             fem.kIntegrateAssemble,
             9,
-            sizeof(cl_mem),
-            &fem.dElementColors
+            sizeof(index_t),
+            &elementsPerRow
         ),
-        "integrate-assemble colors"
+        "integrate-assemble elementsPerRow"
     );
 
     checkOpenCLError(
@@ -2709,21 +2684,29 @@ void IntegrateElementsAssembleColor(
 	SparseMatrixOpenCL&,
 	ResidualIncrementOpenCL&,
     FEMOpenCL& fem,
-    const Mesh&,
+    const Mesh& mesh,
     const Material&)
 {
-    // ========================================================
-    // Arguments invariant across the four color launches
-    // ========================================================
+    const index_t nx = mesh.Nx - 1;
+    const index_t ny = mesh.Ny - 1;
 
-    // ========================================================
-    // Execute four colors sequentially
-    // ========================================================
-
+    // The in-order queue serializes colors, which can share assembly entries.
     for (index_t color = 0;
          color < 4;
          ++color)
     {
+        const index_t parityX = color & 1;
+        const index_t parityY = (color >> 1) & 1;
+        const index_t colorNx = (nx + 1 - parityX) / 2;
+        const index_t colorNy = (ny + 1 - parityY) / 2;
+        const size_t colorCount =
+            static_cast<size_t>(colorNx) * static_cast<size_t>(colorNy);
+
+        if (colorCount == 0)
+            continue;
+
+        const size_t globalSize = roundUp(colorCount, fem.elementLocalSize);
+
         checkOpenCLError(
             clSetKernelArg(
                 fem.kIntegrateAssemble,
@@ -2740,7 +2723,7 @@ void IntegrateElementsAssembleColor(
                 fem.kIntegrateAssemble,
                 1,
                 nullptr,
-                &fem.elementGlobalSize,
+                &globalSize,
                 &fem.elementLocalSize,
                 0,
                 nullptr,
@@ -3076,7 +3059,7 @@ void SolveNonlinearProblem(
     scalar pcgTolerance,
 
     index_t maxPCGIterations, index_t checkEveryPCGIteration,
-    LinearSolverBackend linearSolver)
+    LinearSolverBackend linearSolver, bool SVMDesired, const std::array<SVMType, 5> OrderOfDesiredSVM)
 {
     if (numLoadSteps <= 0 || maxNewtonIterations <= 0 ||
         !std::isfinite(newtonTolerance) || newtonTolerance <= 0)
@@ -3091,7 +3074,7 @@ void SolveNonlinearProblem(
     } else if (!pcg.program) {
         // Allocate custom workspace only when this backend is actually selected.
         pcg = InitializePCGWorkspaceOpenCL(runtime, mat, incr,
-                                           maxPCGIterations, checkEveryPCGIteration);
+                                           maxPCGIterations, checkEveryPCGIteration, CL_FALSE, SVMDesired, OrderOfDesiredSVM);
     }
 
     // ========================================================
@@ -3514,12 +3497,6 @@ void DestroyFEMOpenCL(FEMOpenCL& fem)
             fem.dElementDofs
         );
 
-    if (fem.dElementColors)
-        clReleaseMemObject(
-            fem.dElementColors
-        );
-
-
     if (fem.dU)
         clReleaseMemObject(
             fem.dU
@@ -3742,4 +3719,3 @@ void DestroySparseMatrix(SparseMatrixOpenCL& mat){
     mat = SparseMatrixOpenCL{};
 
 };
-

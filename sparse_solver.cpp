@@ -1,5 +1,9 @@
 #include "sparse_solver.hpp"
+#include "matrixfunctions.hpp"
+#include <charconv>
+#include <fstream>
 #include <limits>
+#include <string_view>
 
 #ifndef FEM_ENABLE_VIENNACL
 #define FEM_ENABLE_VIENNACL 0
@@ -24,19 +28,104 @@ const char* LinearSolverName(LinearSolverBackend backend)
     throw std::invalid_argument("Unknown linear solver backend.");
 }
 
+namespace {
+
+LinearSolverBackend ParseSolverValue(std::string_view value)
+{
+    if (value == "custom") return LinearSolverBackend::CustomPCG;
+    if (value == "viennacl") {
+        if (!ViennaCLAvailable())
+            throw std::runtime_error("ViennaCL is disabled; rebuild with WITH_VIENNACL=1 (see README.md).");
+        return LinearSolverBackend::ViennaCLCG;
+    }
+    throw std::invalid_argument("Invalid --solver value '" + std::string(value) +
+                                "'; expected custom or viennacl.");
+}
+
+template<typename T>
+T ParseNumericValue(std::string_view option, std::string_view value)
+{
+    T result{};
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+        throw std::invalid_argument("Invalid numeric value for " + std::string(option) +
+                                    ": '" + std::string(value) + "'.");
+    return result;
+}
+
+index_t ParseIntegerValue(std::string_view option, std::string_view value, index_t minimum)
+{
+    const index_t result = ParseNumericValue<index_t>(option, value);
+    if (result < minimum)
+        throw std::invalid_argument(std::string(option) + " must be at least " +
+                                    std::to_string(minimum) + ".");
+    return result;
+}
+
+} // namespace
+
+std::tuple<bool, SVMType> ParseSVMOption(std::string_view option, std::string_view value)
+{
+    if (value == "none") return {false, SVMType::UNINITIALIZED};
+    if (value == "COARSE_GRAIN_BUFFER") return {true, SVMType::COARSE_GRAIN_BUFFER};
+    if (value == "FINE_GRAIN_BUFFER") return {true, SVMType::FINE_GRAIN_BUFFER};
+    if (value == "FINE_GRAIN_BUFFER_ATOMICS") return {true, SVMType::FINE_GRAIN_BUFFER_ATOMICS};
+    if (value == "FINE_GRAIN_SYSTEM") return {true, SVMType::FINE_GRAIN_SYSTEM};
+    if (value == "FINE_GRAIN_SYSTEM_ATOMICS") return {true, SVMType::FINE_GRAIN_SYSTEM_ATOMICS};
+    throw std::invalid_argument("Invalid " + std::string(option) + " value '" + std::string(value) +
+                                "'; expected none, COARSE_GRAIN_BUFFER, FINE_GRAIN_BUFFER, "
+                                "FINE_GRAIN_BUFFER_ATOMICS, FINE_GRAIN_SYSTEM, or FINE_GRAIN_SYSTEM_ATOMICS.");
+}
+
+
 LinearSolverBackend ParseLinearSolverBackend(int argc, char** argv)
 {
     if (argc == 1) return LinearSolverBackend::CustomPCG;
     if (argc == 2) {
-        const std::string option(argv[1]);
-        if (option == "--solver=custom") return LinearSolverBackend::CustomPCG;
-        if (option == "--solver=viennacl") {
-            if (!ViennaCLAvailable())
-                throw std::runtime_error("ViennaCL is disabled; rebuild with WITH_VIENNACL=1 (see README.md).");
-            return LinearSolverBackend::ViennaCLCG;
-        }
+        const std::string_view option(argv[1]);
+        if (option.substr(0, 9) == "--solver=")
+            return ParseSolverValue(option.substr(9));
     }
     throw std::invalid_argument("Usage: executable [--solver=custom|--solver=viennacl]");
+}
+
+MainArguments_t ParseMainArguments(int argc, char** argv)
+{
+    MainArguments_t args;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view argument(argv[i]);
+        const auto equals = argument.find('=');
+        if (argument.substr(0, 2) != "--" || equals == std::string_view::npos ||
+            equals + 1 == argument.size())
+            throw std::invalid_argument("Expected --name=value, got '" + std::string(argument) + "'.");
+
+        const auto option = argument.substr(0, equals);
+        const auto value = argument.substr(equals + 1);
+        if (option == "--solver") {
+            args.linearSolver = ParseSolverValue(value);
+        } else if (option == "--nel") {
+            args.nel = ParseIntegerValue(option, value, 1);
+        } else if (option == "--TractionOverYieldStress" || option == "--TractioinOverYieldStress") {
+            args.tractionOverYieldStress = ParseNumericValue<scalar>(option, value);
+            if (!std::isfinite(args.tractionOverYieldStress))
+                throw std::invalid_argument(std::string(option) + " must be finite.");
+        } else if (option == "--LoadIncrements") {
+            args.loadIncrements = ParseIntegerValue(option, value, 1);
+        } else if (option == "--maxNewtonIter") {
+            args.maxNewtonIter = ParseIntegerValue(option, value, 1);
+        } else if (option == "--maxPCGIter") {
+            args.maxPCGIter = ParseIntegerValue(option, value, 0);
+        } else if (option == "--svmType") {
+            args.svmProtocol = ParseSVMOption(option, value);
+        } else if (option == "--checkEvery") {
+            args.checkEvery = ParseIntegerValue(option, value, 1);
+        } else if (option == "--min_work_group_size") {
+            args.minWorkGroupSize = ParseIntegerValue(option, value, 2);
+        } else {
+            throw std::invalid_argument("Unknown verification option '" + std::string(option) + "'.");
+        }
+    }
+    return args;
 }
 
 #if FEM_ENABLE_VIENNACL

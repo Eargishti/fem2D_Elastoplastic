@@ -115,6 +115,8 @@ inline void elastic_stress(scalar E,scalar nu,const scalar eps[6],const scalar e
 
 
 
+RUSTICL_ENABLE=radeonsi ./verification2Dquad --solver=custom --nel=2040 --TractioinOverYieldStress=1.2 --LoadIncrements=50 --maxNewtonIter=55 --maxPCGIter=15000 --checkEvery=90 --min_work_group_size=256 --svmType=COARSE_GRAIN_BUFFER
+
 
 
 
@@ -124,3 +126,7 @@ inline void elastic_stress(scalar E,scalar nu,const scalar eps[6],const scalar e
 
 
 opencode -s ses_e128c1239ffegv64KrsyZRl6tz
+
+new:
+ses_de60b5329ffemLPTSqqp1q3W91
+ses_de60b5329ffemLPTSqqp1q3W91

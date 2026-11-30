@@ -24,7 +24,6 @@ struct FEMOpenCL {
 
     // Mesh topology
     cl_mem dElementDofs   = nullptr;
-    cl_mem dElementColors = nullptr;
 
 
     cl_mem dU = nullptr;
@@ -49,7 +48,6 @@ struct FEMOpenCL {
     index_t numGaussPoints = 0;
 
     size_t elementLocalSize  = 0;
-    size_t elementGlobalSize = 0;
 
     size_t systemLocalSize   = 0;
     size_t systemGlobalSize  = 0;
@@ -130,10 +128,8 @@ struct NonlinearProblem_t {
 std::vector<index_t> FlattenElementDofs(const Mesh& mesh);
 
 
-std::vector<index_t> FlattenElementColors(const Mesh& mesh);
-
-
-// Consumes mesh.elements after uploading its DOFs/colors. Mesh dimensions and
+// Consumes mesh.elements after uploading its DOFs. Assembly uses implicit
+// checkerboard colors on the row-major rectangular grid. Mesh dimensions and
 // nodes remain available for analytical solutions and output.
 FEMOpenCL InitializeFEMOpenCL(
     const OpenCLRuntime& runtime,
@@ -234,7 +230,7 @@ void SolveNonlinearProblem(
 
     index_t maxPCGIterations,
 	index_t checkEveryPCGIteration,
-    LinearSolverBackend linearSolver = LinearSolverBackend::CustomPCG);
+    LinearSolverBackend linearSolver = LinearSolverBackend::CustomPCG, bool SVMDesired = true, const std::array<SVMType, 5> OrderOfDesiredSVM = DefaultSVMOrder);
 
 void DestroyFEMOpenCL(FEMOpenCL& fem);
 
